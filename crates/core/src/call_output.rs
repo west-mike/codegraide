@@ -197,11 +197,23 @@ impl CallJsonReport {
                 fan_in: CALL_FAN_IN_DEFINITION_VERSION,
                 fan_out: CALL_FAN_OUT_DEFINITION_VERSION,
                 strongly_connected_components: CALL_SCC_DEFINITION_VERSION,
-                symbol_index: (language == "cpp").then_some("cpp-symbol-index-v2"),
+                symbol_index: match language {
+                    "cpp" => Some("cpp-symbol-index-v2"),
+                    "rust" => Some("rust-symbol-index-v1"),
+                    _ => None,
+                },
                 declaration_definition_linking: (language == "cpp")
                     .then_some("cpp-declaration-definition-linking-v2"),
-                call_references: (language == "cpp").then_some("cpp-call-references-v1"),
-                call_resolution: (language == "cpp").then_some("cpp-call-resolution-v1"),
+                call_references: match language {
+                    "cpp" => Some("cpp-call-references-v1"),
+                    "rust" => Some("rust-calls-v1"),
+                    _ => None,
+                },
+                call_resolution: match language {
+                    "cpp" => Some("cpp-call-resolution-v1"),
+                    "rust" => Some("rust-call-resolution-v1"),
+                    _ => None,
+                },
                 modules: (language == "cpp").then_some("cpp-modules-v1"),
             },
             coverage: JsonCallCoverage {

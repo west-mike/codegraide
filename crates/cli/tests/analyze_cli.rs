@@ -90,7 +90,14 @@ fn json_analysis_contains_provenance_spans_and_inventory_only_languages() {
         report["analysis"]["definition_version"],
         "syntax-analysis-v6"
     );
-    assert_eq!(report["inventory"]["inventory_only_languages"]["rust"], 1);
+    assert!(report["inventory"]["inventory_only_languages"]["rust"].is_null());
+    assert!(
+        report["analyzers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["language"] == "rust")
+    );
     assert_eq!(
         report["analyzers"][0]["grammar"]["name"],
         "tree-sitter-python"
@@ -112,7 +119,7 @@ fn json_analysis_contains_provenance_spans_and_inventory_only_languages() {
         report["analyzers"][0]["files"][0]["explicit_exports"]["names"][0]["span"]["start"]["line"],
         1
     );
-    assert_eq!(report["documentation_coverage"]["status"], "complete");
+    assert_eq!(report["documentation_coverage"]["status"], "partial");
     let symbols = report["analyzers"][0]["files"][0]["symbols"]
         .as_array()
         .expect("symbols should be an array");

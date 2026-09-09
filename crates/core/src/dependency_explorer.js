@@ -16,6 +16,21 @@ const dependencyTools = (() => {
     }
     return ids;
   }
+  // Traverse each direction independently: reversing direction at a shared
+  // dependency would incorrectly highlight siblings outside the selected chain.
+  function selectionChain(nodes, relations, selected) {
+    if (!nodes.some(node => node.id === selected)) {
+      return {nodes:new Set(nodes.map(node => node.id)),edges:new Set(relations.map((_,index)=>index))};
+    }
+    const upstream=trace(nodes,relations,[selected],'dependents',Infinity);
+    const downstream=trace(nodes,relations,[selected],'dependencies',Infinity);
+    const edges=new Set();
+    relations.forEach((relation,index)=>{
+      if ((upstream.has(relation.source)&&upstream.has(relation.target)) ||
+          (downstream.has(relation.source)&&downstream.has(relation.target))) edges.add(index);
+    });
+    return {nodes:new Set([...upstream,...downstream]),edges};
+  }
   function path(nodes, relations, from, to) {
     const ids = new Set(nodes.filter(local).map(n => n.id));
     if (!ids.has(from) || !ids.has(to)) return null;
@@ -88,6 +103,53 @@ const dependencyTools = (() => {
     }
     return {items:graph.items.filter(n=>ids.has(n.id)),relations:graph.relations.filter(r=>ids.has(r.source)&&ids.has(r.target)),omitted:graph.items.length-ids.size};
   }
-  return { graphWindow, local, trace, path, validateArchitecture, membership, violations, snapshot, validateSnapshot, compare };
+  // Condense cycles in the *displayed* graph, including collapsed architecture
+  // groups. Global metric SCCs cannot describe cycles created by grouping.
+  function layout(items, relations, vertical=false, offsets=new Map()) {
+    const ordered=[...items].sort((a,b)=>a.name.localeCompare(b.name)||a.id.localeCompare(b.id));
+    const ids=ordered.map(n=>n.id),adj=new Map(ids.map(id=>[id,[]])),reverse=new Map(ids.map(id=>[id,[]]));
+    for(const r of relations)if(adj.has(r.source)&&adj.has(r.target)){adj.get(r.source).push(r.target);reverse.get(r.target).push(r.source)}
+    const visited=new Set(),finish=[];
+    for(const seed of ids){
+      if(visited.has(seed))continue;
+      visited.add(seed);const stack=[[seed,0]];
+      while(stack.length){const frame=stack[stack.length-1],neighbors=adj.get(frame[0]);
+        if(frame[1]<neighbors.length){const next=neighbors[frame[1]++];if(!visited.has(next)){visited.add(next);stack.push([next,0])}}
+        else{finish.push(frame[0]);stack.pop()}
+      }
+    }
+    const component=new Map();let count=0;
+    for(const seed of finish.reverse()){
+      if(component.has(seed))continue;
+      const stack=[seed];component.set(seed,count);
+      while(stack.length){const id=stack.pop();for(const next of reverse.get(id))if(!component.has(next)){component.set(next,count);stack.push(next)}}
+      count++;
+    }
+    const edges=Array.from({length:count},()=>new Set()),indegree=Array(count).fill(0),rank=Array(count).fill(0);
+    for(const [source,neighbors] of adj)for(const target of neighbors){const a=component.get(source),b=component.get(target);if(a!==b&&!edges[a].has(b)){edges[a].add(b);indegree[b]++}}
+    const queue=indegree.flatMap((n,i)=>n===0?[i]:[]);
+    for(let i=0;i<queue.length;i++){const source=queue[i];for(const target of edges[source]){rank[target]=Math.max(rank[target],rank[source]+1);if(--indegree[target]===0)queue.push(target)}}
+    const layers=new Map();for(const item of ordered){const level=rank[component.get(item.id)];if(!layers.has(level))layers.set(level,[]);layers.get(level).push(item)}
+    const positions=new Map(),maxRows=Math.max(0,...[...layers.values()].map(row=>row.length));
+    for(const [level,row] of layers)row.forEach((item,index)=>{
+      const slot=(maxRows-row.length)/2+index;
+      const expanded=['cycle','package','architecture'].includes(item.kind);
+      const base=vertical
+        ?{x:70+slot*250+(expanded?0:15),y:60+level*160}
+        :{x:70+level*285,y:60+slot*96+(expanded?0:6)};
+      const moved=offsets.get(item.id)||{x:0,y:0};positions.set(item.id,{x:base.x+moved.x,y:base.y+moved.y});
+    });
+    return positions;
+  }
+  // Keep labels readable. When a graph exceeds the viewport, center its focus
+  // and leave the remaining nodes accessible by pan/zoom rather than shrinking text.
+  function frame(bounds, width, height, focus) {
+    const graphWidth=Math.max(1,bounds.maxX-bounds.minX),graphHeight=Math.max(1,bounds.maxY-bounds.minY);
+    const fitted=Math.min((width-90)/graphWidth,(height-110)/graphHeight);
+    const scale=Math.min(1.35,Math.max(0.7,fitted));
+    const center=focus&&fitted<0.7?focus:{x:(bounds.minX+bounds.maxX)/2,y:(bounds.minY+bounds.maxY)/2};
+    return {scale,x:width/2-center.x*scale,y:height/2-center.y*scale};
+  }
+  return { selectionChain, frame, layout, graphWindow, local, trace, path, validateArchitecture, membership, violations, snapshot, validateSnapshot, compare };
 })();
 if (typeof module !== 'undefined') module.exports = dependencyTools;

@@ -170,6 +170,7 @@ pub fn evaluate_documentation_coverage(
 
     let definitions = analyzers
         .iter()
+        .filter(|run| !run.files.is_empty())
         .filter(|run| {
             run.descriptor
                 .capabilities

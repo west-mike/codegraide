@@ -44,3 +44,29 @@ test('containment follows language separators and never guesses unknown scopes',
  }
  assert(!languages.isDirectChild({language:'future',name:'X'},{language:'future',name:'X::run'}));
 });
+
+test('Rust highlighting preserves lifetimes, nested comments and raw strings',()=>{
+ const highlight=languages.highlighter('rust'),state={};
+ const lifetime=highlight("fn get<'a>(x: &'a str) -> &'a str { x }",state);
+ assert.match(lifetime,/tok-keyword/);assert.doesNotMatch(lifetime,/tok-string/);
+ highlight('/* outer /* inner */',state);
+ assert.doesNotMatch(highlight('fn still_comment()',state),/tok-keyword/);
+ highlight('*/',state);assert.match(highlight('fn next() {}',state),/tok-keyword/);
+ highlight('let x = r##"first',state);
+ assert.doesNotMatch(highlight('// string content',state),/tok-comment/);
+ highlight('last"##;',state);assert.match(highlight('return 1;',state),/tok-keyword/);
+ assert.equal(languages.owner('demo::Worker::run','rust'),'demo::Worker');
+});
+
+test('Rust modules and traits expose members in the shared call explorer',()=>{
+ for(const kind of ['module','trait','enum','union','struct','class','namespace'])assert(languages.isContainer({kind}));
+ assert(!languages.isContainer({kind:'function'}));
+ assert(languages.isDirectChild({language:'rust',name:'demo::Worker'},{language:'rust',name:'demo::Worker::run'}));
+});
+
+test('Rust type navigation includes written trait impl methods without merging unrelated types',()=>{
+ const parent={language:'rust',kind:'struct',name:'demo::Worker'};
+ assert(languages.isDirectChild(parent,{language:'rust',name:'demo::<Worker as Run>::run'}));
+ assert(!languages.isDirectChild(parent,{language:'rust',name:'demo::<Other as Run>::run'}));
+ assert(!languages.isDirectChild(parent,{language:'rust',name:'demo::<Worker as Run>::run::nested'}));
+});

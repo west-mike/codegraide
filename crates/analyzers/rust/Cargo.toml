@@ -1,0 +1,14 @@
+[package]
+name = "codegraide-analyzer-rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+codegraide-core = { path = "../../core" }
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

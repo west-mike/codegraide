@@ -5,7 +5,7 @@ Examples:
   codegraide review-context . --symbol 'REFERENCE_FROM_JSON' --depth 2 --format json
 
 Comparison and retrieval:
-  Context covers Python and C++, including mixed projects. Both revisions must exist locally;
+  Context covers Python, C++, and Rust, including mixed projects. Both revisions must exist locally;
   comparison is direct, not a merge-base diff. Uncommitted/untracked files are
   excluded. Unsupported changed files retain metadata, not function context.
   Comparison includes before/after definitions, unchanged callers, callee
@@ -30,10 +30,14 @@ Python snapshots:
   back to committed src/ or the repository root. No interpreter or worktree
   metadata is consulted. Dynamic imports and arbitrary instance dispatch remain
   unresolved. Python annotations supply lexical type candidates, not runtime types.
-  JSON language is python, cpp, mixed, or none; each symbol and analyzer records
+  JSON language is python, cpp, rust, mixed, or none; each symbol and analyzer records
   its language. Calls and supporting-type relationships never cross languages.
 
 Operational bounds:
   Git metadata responses are limited to 16 MiB, snapshots to 100,000 entries,
   and Git work shares a 120-second deadline. Parser execution is not interrupted
   by that deadline. Invalid source locations and missing endpoints are diagnosed.
+
+Rust snapshots:
+  Read committed Rust files and Cargo manifests, without running Cargo or rustc.
+  Written module and call resolution retains macro, cfg and receiver uncertainty.

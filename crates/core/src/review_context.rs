@@ -391,7 +391,15 @@ fn callable(s: &ProjectSymbol) -> bool {
     )
 }
 fn type_symbol(s: &ProjectSymbol) -> bool {
-    matches!(s.id.kind, SymbolKind::Class | SymbolKind::Struct)
+    matches!(
+        s.id.kind,
+        SymbolKind::Class
+            | SymbolKind::Struct
+            | SymbolKind::Enum
+            | SymbolKind::Trait
+            | SymbolKind::Union
+            | SymbolKind::TypeAlias
+    )
 }
 fn signature(s: &ProjectSymbol) -> &str {
     s.signature

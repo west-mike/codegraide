@@ -545,13 +545,13 @@ fn mixed_repository_reports_independent_languages_and_qualified_focus() {
         .iter()
         .map(|entry| entry["language"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(languages, ["cpp", "python"]);
+    assert_eq!(languages, ["cpp", "python", "rust"]);
     assert!(
         report["unavailable_languages"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["language"] == "rust")
+            .all(|entry| entry["language"] != "rust")
     );
 
     let ambiguous = run(&[

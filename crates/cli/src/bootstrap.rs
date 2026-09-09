@@ -3,6 +3,7 @@ use std::fmt;
 
 use codegraide_analyzer_cpp::CppAnalyzer;
 use codegraide_analyzer_python::PythonAnalyzer;
+use codegraide_analyzer_rust::RustAnalyzer;
 use codegraide_core::{AnalyzerRegistry, AnalyzerRegistryError, LanguageAnalyzer};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -62,6 +63,13 @@ pub(crate) fn build_builtin_analyzer_registry(
             PythonAnalyzer::without_documentation()
         }
     })?;
+    register_builtin_analyzer(&mut registry, "Rust", || {
+        if features.documentation {
+            RustAnalyzer::new()
+        } else {
+            RustAnalyzer::without_documentation()
+        }
+    })?;
     Ok(registry)
 }
 
@@ -88,8 +96,9 @@ where
 /// The CLI composes snapshot capabilities; core only reads the selected blobs.
 pub(crate) fn snapshot_input(path: &std::path::Path) -> bool {
     path == std::path::Path::new("pyproject.toml")
+        || path.file_name().is_some_and(|name| name == "Cargo.toml")
         || codegraide_core::detect_language(path)
-            .is_some_and(|language| matches!(language.as_str(), "cpp" | "python"))
+            .is_some_and(|language| matches!(language.as_str(), "cpp" | "python" | "rust"))
 }
 
 pub(crate) struct SnapshotResolution {
@@ -143,6 +152,16 @@ pub(crate) fn resolve_snapshot(
                 result.symbols.extend(resolution.symbols);
                 result.calls.extend(resolution.resolutions);
                 result.diagnostics.extend(dependencies.diagnostics);
+                result.diagnostics.extend(resolution.diagnostics);
+            }
+            "rust" => {
+                let dependencies =
+                    codegraide_analyzer_rust::resolve_rust_snapshot_dependencies(analysis, git)
+                        .map_err(|e| SnapshotError::Analysis(Box::new(e)))?;
+                let resolution =
+                    codegraide_analyzer_rust::resolve_rust_calls(analysis, &dependencies);
+                result.symbols.extend(resolution.symbols);
+                result.calls.extend(resolution.resolutions);
                 result.diagnostics.extend(resolution.diagnostics);
             }
             _ => {}

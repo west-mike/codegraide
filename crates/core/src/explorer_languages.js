@@ -6,6 +6,7 @@ const ExplorerLanguages = (() => {
 
   const adapters = new Map([
     ['cpp', {syntax:true, keywords:cppKeywords, types:cppTypes, comment:'//', block:true, preprocessor:true, scope:'::'}],
+    ['rust', {syntax:true, keywords:new Set('as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while yield'.split(' ')), types:new Set('bool char str usize isize u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64'.split(' ')), comment:'//', block:true, rust:true, scope:'::'}],
     ['python', {syntax:true, keywords:new Set('and as assert async await break case class continue def del elif else except False finally for from global if import in is lambda match None nonlocal not or pass raise return True try while with yield'.split(' ')), types:new Set(), comment:'#', triple:true, scope:'.'}]
   ]);
   const fallback = {syntax:false, keywords:new Set(), types:new Set(), scope:null};
@@ -19,6 +20,22 @@ const ExplorerLanguages = (() => {
       if (spec.preprocessor && !state.block && line.trimStart().startsWith('#')) return token('preproc', line);
       let out = '', i = 0;
       while (i < line.length) {
+        if (spec.rust && state.rawEnd) {
+          const end=line.indexOf(state.rawEnd,i);
+          if(end<0)return out+token('string',line.slice(i));
+          const next=end+state.rawEnd.length;
+          out+=token('string',line.slice(i,next));i=next;state.rawEnd=null;continue;
+        }
+        if (spec.rust && (state.rustCommentDepth || line.startsWith('/*',i))) {
+          const start=i;
+          if(!state.rustCommentDepth){state.rustCommentDepth=1;i+=2;}
+          while(i<line.length && state.rustCommentDepth){
+            if(line.startsWith('/*',i)){state.rustCommentDepth++;i+=2;}
+            else if(line.startsWith('*/',i)){state.rustCommentDepth--;i+=2;}
+            else i++;
+          }
+          out+=token('comment',line.slice(start,i));continue;
+        }
         if (state.block) {
           const end = line.indexOf('*/', i);
           if (end < 0) return out + token('comment', line.slice(i));
@@ -44,6 +61,18 @@ const ExplorerLanguages = (() => {
           const quote = line.slice(i, i + 3), end = line.indexOf(quote, i + 3);
           if (end < 0) {state.quote = quote; return out + token('string', line.slice(i));}
           out += token('string', line.slice(i, end + 3)); i = end + 3; continue;
+        }
+        if(spec.rust){
+          const raw=/^(?:br|cr|r)(#*)"/.exec(line.slice(i));
+          if(raw){
+            const delimiter='"'+raw[1],end=line.indexOf(delimiter,i+raw[0].length);
+            if(end<0){state.rawEnd=delimiter;return out+token('string',line.slice(i));}
+            const next=end+delimiter.length;out+=token('string',line.slice(i,next));i=next;continue;
+          }
+          const lifetime=/^'[A-Za-z_][A-Za-z0-9_]*/.exec(line.slice(i));
+          if(lifetime && line[i+lifetime[0].length]!=="'"){
+            out+=esc(lifetime[0]);i+=lifetime[0].length;continue;
+          }
         }
         const ch = line[i];
         if (ch === '"' || ch === "'") {
@@ -94,12 +123,21 @@ const ExplorerLanguages = (() => {
     if(language!=='cpp')return true;
     return (text.match(/</g)||[]).length===(text.match(/>/g)||[]).length&&!/(^|::)DOCTEST_/.test(text);
   }
+  function isContainer(node) { return ['class','struct','namespace','module','trait','enum','union'].includes(node.kind); }
   function isDirectChild(parent, child) {
     const separator=get(parent.language).scope;
     if(!separator||parent.language!==child.language)return false;
     const prefix=parent.name+separator;
-    return child.name.startsWith(prefix)&&!child.name.slice(prefix.length).includes(separator);
+    if(child.name.startsWith(prefix)&&!child.name.slice(prefix.length).includes(separator))return true;
+    if(parent.language==='rust'&&['struct','enum','union'].includes(parent.kind)){
+      const end=child.name.lastIndexOf('>::'),start=child.name.indexOf('<');
+      if(start>=0&&end>start&&!child.name.slice(end+3).includes('::')){
+        const implementation=child.name.slice(start+1,end),split=implementation.indexOf(' as ');
+        if(split>=0)return child.name.slice(0,start)+implementation.slice(0,split)===parent.name;
+      }
+    }
+    return false;
   }
-  return {get, highlighter, owner, isSupport, readable, isDirectChild};
+  return {get, highlighter, owner, isSupport, readable, isContainer, isDirectChild};
 })();
 if(typeof module!=='undefined')module.exports=ExplorerLanguages;

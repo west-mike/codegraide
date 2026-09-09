@@ -280,7 +280,7 @@ pub fn render_dependency_html_with_query(
         .unwrap_or("");
     let unit_kind = match language {
         "cpp" => "file",
-        "python" => "module",
+        "python" | "rust" => "module",
         _ => "unit",
     };
     render_dependency_html_with_presentation(
@@ -948,6 +948,22 @@ fn html_hierarchy(view: &DependencyGraphView) -> Vec<HtmlHierarchyGroup> {
                         .split('.')
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
+                } else if module.id.language().as_str() == "rust" {
+                    let mut parts = module
+                        .id
+                        .qualified_name()
+                        .split("::")
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    // Keep executable and integration-test targets inside their
+                    // crate's overview group instead of creating one group per test.
+                    if let Some((crate_name, _)) = parts[0].split_once('@') {
+                        parts[0] = crate_name.to_owned();
+                    }
+                    if parts.len() > 1 {
+                        parts.pop();
+                    }
+                    parts
                 } else {
                     module
                         .path
@@ -1004,7 +1020,7 @@ fn html_node(node: &DependencyGraphViewNode) -> HtmlNode {
         DependencyNode::StandardLibrary(module) => (
             module.qualified_name().to_owned(),
             "standard-library",
-            "Python standard library".to_owned(),
+            format!("{} standard library", module.language().as_str()),
             None,
             None,
             None,
@@ -1192,6 +1208,29 @@ fn html_relation(
 }
 
 fn short_name(name: &str) -> String {
+    // Written #[path] targets can be unresolved filenames rather than module names.
+    if !name.contains('@') && name.ends_with(".rs") {
+        return Path::new(name)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    // Cargo target identities can contain filenames; their extension is not a label.
+    if name.contains("::") {
+        return name.rsplit("::").next().unwrap_or(name).to_owned();
+    }
+    if name.contains('@') {
+        return name.split_once(':').map_or_else(
+            || name.to_owned(),
+            |(_, path)| {
+                Path::new(path).file_name().map_or_else(
+                    || name.to_owned(),
+                    |file| file.to_string_lossy().into_owned(),
+                )
+            },
+        );
+    }
     name.rsplit('.').next().unwrap_or(name).to_owned()
 }
 
@@ -1202,6 +1241,28 @@ mod tests {
         DependencyGraphFilter, LanguageId, LocalModule, ModuleId, analyze_dependency_graph,
         filter_dependency_graph,
     };
+
+    #[test]
+    fn rust_target_labels_preserve_filename_and_module_names() {
+        assert_eq!(short_name("demo@test:tests/analyzer.rs"), "analyzer.rs");
+        assert_eq!(short_name("demo@test:tests/analyzer.rs::tests"), "tests");
+        assert_eq!(short_name("demo::output"), "output");
+        assert_eq!(short_name("demo@bin"), "demo@bin");
+        assert_eq!(short_name("alternate.rs"), "alternate.rs");
+    }
+
+    #[test]
+    fn rust_overview_groups_crate_roots_modules_and_test_targets() {
+        let modules = ["demo", "demo::output", "demo@test:tests/output.rs"].map(|name| {
+            LocalModule::new(ModuleId::new(LanguageId::new("rust"), name), "src/lib.rs")
+        });
+        let analysis = analyze_dependency_graph(&modules, &[]).unwrap();
+        let view = filter_dependency_graph(&analysis, &DependencyGraphFilter::default()).unwrap();
+        let groups = html_hierarchy(&view);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "demo");
+        assert_eq!(groups[0].members.len(), 3);
+    }
 
     fn local(name: &str) -> LocalModule {
         LocalModule::new(

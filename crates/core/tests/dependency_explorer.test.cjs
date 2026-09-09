@@ -52,3 +52,73 @@ test('large graph window keeps focus and neighbours and never emits dangling edg
  assert.equal(result.omitted,295);assert(ids.has('200'));assert(ids.has('199'));assert(ids.has('201'));assert(result.relations.every(r=>ids.has(r.source)&&ids.has(r.target)));
  assert.equal(t.graphWindow(graph,'200',400).omitted,0);
 });
+
+test('layout keeps dependency direction through displayed cycles in both orientations',()=>{
+ const items=['entry','a','b','leaf','external'].map(id=>({id,name:id}));
+ const edges=[['entry','a'],['a','b'],['b','a'],['b','leaf'],['leaf','external']].map(([source,target])=>({source,target}));
+ for(const vertical of [false,true]){
+  const axis=vertical?'y':'x',positions=t.layout(items,edges,vertical);
+  for(const [source,target] of [['entry','a'],['b','leaf'],['leaf','external']])assert(positions.get(source)[axis]<positions.get(target)[axis],`${source} must precede ${target}`);
+  assert.equal(positions.get('a')[axis],positions.get('b')[axis]);
+  assert.deepEqual(t.layout([...items].reverse(),[...edges].reverse(),vertical),positions);
+ }
+});
+test('layout preserves independent orientation offsets and supports disconnected graphs',()=>{
+ const items=[{id:'a',name:'a'},{id:'b',name:'b'}],edges=[{source:'a',target:'b'}];
+ const base=t.layout(items,edges,true),moved=t.layout(items,edges,true,new Map([['a',{x:10,y:20}]]));
+ assert.equal(moved.get('a').y,base.get('a').y+20);assert.deepEqual(moved.get('b'),base.get('b'));
+ assert.equal(t.layout(items,[],true).size,2);assert.equal(t.layout([],[]).size,0);
+});
+
+test('large graph framing preserves readable labels and centers the selected node',()=>{
+  const focus={x:2000,y:4000};
+  const view=t.frame({minX:0,minY:0,maxX:5000,maxY:9000},700,850,focus);
+  assert.equal(view.scale,0.7);
+  assert.equal(view.x+focus.x*view.scale,350);
+  assert.equal(view.y+focus.y*view.scale,425);
+});
+test('small graph framing fits every node with space around it',()=>{
+  const bounds={minX:70,minY:60,maxX:545,maxY:214};
+  const view=t.frame(bounds,700,850);
+  assert.ok(view.x+bounds.minX*view.scale>=40);
+  assert.ok(view.x+bounds.maxX*view.scale<=660);
+});
+test('shorter dependency layers are centered on the widest layer',()=>{
+  const items=['a','b','c'].map(id=>({id,name:id}));
+  const relations=[{source:'a',target:'c'},{source:'b',target:'c'}];
+  const horizontal=t.layout(items,relations),vertical=t.layout(items,relations,true);
+  assert.equal((horizontal.get('a').y+horizontal.get('b').y)/2,horizontal.get('c').y);
+  assert.equal((vertical.get('a').x+vertical.get('b').x)/2,vertical.get('c').x);
+});
+
+test('selection follows upstream and downstream chains without unrelated branches',()=>{
+ const nodes=['ancestor','parent','focus','child','leaf','sibling','other','isolated'].map(id=>({id}));
+ const relations=[['ancestor','parent'],['parent','focus'],['focus','child'],['child','leaf'],['sibling','child'],['parent','other']].map(([source,target])=>({source,target}));
+ const chain=t.selectionChain(nodes,relations,'focus');
+ assert.deepEqual([...chain.nodes].sort(),['ancestor','child','focus','leaf','parent']);
+ assert.deepEqual([...chain.edges],[0,1,2,3]);
+ for(const selected of [null,'missing']){
+  const all=t.selectionChain(nodes,relations,selected);
+  assert.equal(all.nodes.size,nodes.length);assert.equal(all.edges.size,relations.length);
+ }
+ const isolated=t.selectionChain(nodes,relations,'isolated');
+ assert.deepEqual([...isolated.nodes],['isolated']);assert.equal(isolated.edges.size,0);
+});
+test('selection terminates at cycles and includes visible uncertain evidence',()=>{
+ const nodes=['a','b','c','boundary','other'].map(id=>({id}));
+ const relations=[{source:'a',target:'b'},{source:'b',target:'c'},{source:'c',target:'a'},{source:'c',target:'boundary',kind:'unresolved'}];
+ const chain=t.selectionChain(nodes,relations,'a');
+ assert.deepEqual([...chain.nodes].sort(),['a','b','boundary','c']);
+ assert.equal(chain.edges.size,4);
+});
+
+test('two / three / one node layers share a center in both orientations',()=>{
+ const items=['left1','left2','middle1','middle2','middle3','right'].map(id=>({id,name:id,kind:'package'}));
+ const relations=[['left1','middle1'],['left1','middle2'],['left1','middle3'],['middle1','right'],['middle2','right'],['middle3','right']].map(([source,target])=>({source,target}));
+ for(const vertical of [false,true]){
+  const positions=t.layout(items,relations,vertical),axis=vertical?'x':'y';
+  const leftCenter=(positions.get('left1')[axis]+positions.get('left2')[axis])/2;
+  assert.equal(leftCenter,positions.get('middle2')[axis]);
+  assert.equal(leftCenter,positions.get('right')[axis]);
+ }
+});

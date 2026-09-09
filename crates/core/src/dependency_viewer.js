@@ -42,7 +42,7 @@
         selectedEdge: null,
         hoveredRelation: null,
         query: "",
-        visibleKinds: new Set(presentation.local_kind === "local-file" ? ["local-file"] : ["local-module", "local-file", "standard-library", "installed-distribution", "system-header", "external-header", "context-dependent", "ambiguous", "unresolved"]),
+        visibleKinds: new Set(["local-module", "local-file"]),
         showUncertain: true,
         transform: { x: 30, y: 30, scale: 1 },
         items: [],
@@ -53,7 +53,7 @@
       const kindLabels = {
         "local-module": "Local module",
         "local-file": "Local file",
-        "standard-library": "Python standard library",
+        "standard-library": "Standard library",
         "installed-distribution": "Installed package",
         "system-header": "System header",
         "external-header": "External header",
@@ -83,6 +83,7 @@
 
       document.querySelectorAll("[data-kind]").forEach(input => {
         input.checked = state.visibleKinds.has(input.dataset.kind);
+        input.closest('label').hidden = !data.nodes.some(node => node.kind === input.dataset.kind);
       });
 
       summary.textContent = data.query
@@ -144,7 +145,7 @@
           const belongsHere = current ? directGroup?.id === current.id : !directGroup;
           if (belongsHere && !memberToGroup.has(node.id)) {
             const displayNode = node.name === current?.qualified_name
-              ? { ...node, short_name: "__init__", subtitle: node.path }
+              ? { ...node, short_name: (node.path||node.short_name).split('/').pop(), subtitle: node.path }
               : node;
             items.push({ ...displayNode, members: [node.id] });
             memberToGroup.set(node.id, node.id);
@@ -251,76 +252,9 @@
         return overviewGraph();
       }
 
-      function componentId(item) {
-        if (item.kind === "cycle") return item.id;
-        const cycle = cycleByMember.get(item.id);
-        return cycle ? `component-${cycle.number}` : item.id;
-      }
-
       function layout(items, relations) {
-        const itemById = new Map(items.map(item => [item.id, item]));
-        const components = new Map();
-        items.forEach(item => {
-          const id = componentId(item);
-          if (!components.has(id)) components.set(id, []);
-          components.get(id).push(item.id);
-        });
-        const adjacency = new Map([...components.keys()].map(id => [id, new Set()]));
-        const indegree = new Map([...components.keys()].map(id => [id, 0]));
-        relations.forEach(relation => {
-          const sourceItem = itemById.get(relation.source);
-          const targetItem = itemById.get(relation.target);
-          if (!sourceItem || !targetItem) return;
-          const source = componentId(sourceItem);
-          const target = componentId(targetItem);
-          if (source !== target && !adjacency.get(source).has(target)) {
-            adjacency.get(source).add(target);
-            indegree.set(target, indegree.get(target) + 1);
-          }
-        });
-
-        const rank = new Map([...components.keys()].map(id => [id, 0]));
-        const queue = [...components.keys()].filter(id => indegree.get(id) === 0).sort();
-        const processed = new Set();
-        while (queue.length) {
-          const current = queue.shift();
-          processed.add(current);
-          [...adjacency.get(current)].sort().forEach(target => {
-            rank.set(target, Math.max(rank.get(target), rank.get(current) + 1));
-            indegree.set(target, indegree.get(target) - 1);
-            if (indegree.get(target) === 0) queue.push(target);
-          });
-          queue.sort();
-        }
-
-        const remaining = [...components.keys()].filter(id => !processed.has(id)).sort();
-        remaining.forEach(id => {
-          const predecessors = relations
-            .filter(relation => componentId(itemById.get(relation.target)) === id)
-            .map(relation => componentId(itemById.get(relation.source)))
-            .filter(source => source !== id && processed.has(source));
-          rank.set(id, predecessors.length ? Math.max(...predecessors.map(source => rank.get(source) + 1)) : 0);
-        });
-
-        const columns = new Map();
-        items.forEach(item => {
-          const itemRank = rank.get(componentId(item)) || 0;
-          if (!columns.has(itemRank)) columns.set(itemRank, []);
-          columns.get(itemRank).push(item);
-        });
-        columns.forEach(column => column.sort((a, b) => a.name.localeCompare(b.name)));
-
-        const maxRows = Math.max(1, ...[...columns.values()].map(column => column.length));
-        const positions = new Map();
-        [...columns.entries()].sort((a, b) => a[0] - b[0]).forEach(([columnNumber, column]) => {
-          const offset = (maxRows - column.length) * 48;
-          column.forEach((item, row) => {
-            const base=state.topDown?{x:70+(row-(column.length-1)/2)*250,y:60+columnNumber*160}:{x:70+columnNumber*285,y:60+offset+row*96};
-            const moved=state.offsets[state.topDown?'vertical':'horizontal'].get(item.id)||{x:0,y:0};
-            positions.set(item.id,{x:base.x+moved.x,y:base.y+moved.y});
-          });
-        });
-        return positions;
+        return dependencyTools.layout(items, relations, state.topDown,
+          state.offsets[state.topDown?'vertical':'horizontal']);
       }
 
       function render(fit=true) {
@@ -440,8 +374,9 @@
       }
 
       function inspectItem(item){
+        if(state.inspected===item.id){clearInspection();return}
         state.inspected=item.id;state.selectedEdge=null;workspace.classList.remove('hide-details');field('toggle-details').textContent='Hide details';field('toggle-details').setAttribute('aria-pressed','true');
-        nodeLayer.querySelectorAll('.node').forEach(e=>e.classList.toggle('is-inspected',e.dataset.nodeId===item.id&&item.id!==state.selected));
+        updateSelectionStyles();
         if(item.kind==='cycle')showCycleDetails(item);else if(item.kind==='architecture'||item.kind==='package')showArchitectureDetails(item);else showNodeDetails(nodeById.get(item.id));
       }
       function exploreItem(item){
@@ -565,32 +500,25 @@
       }
 
       function updateSelectionStyles() {
-        const selectedItem = state.items.find(item => item.id === state.selected);
-        const related = new Set(selectedItem ? [selectedItem.id] : []);
-        if (selectedItem) {
-          state.relations.forEach(relation => {
-            if (relation.source === selectedItem.id) related.add(relation.target);
-            if (relation.target === selectedItem.id) related.add(relation.source);
-          });
-        }
+        const chain = dependencyTools.selectionChain(state.items,state.relations,state.inspected);
         const query = state.query.trim().toLowerCase();
         nodeLayer.querySelectorAll(".node").forEach(element => {
           const item = state.items.find(candidate => candidate.id === element.dataset.nodeId);
           const memberNames = item.members.map(id => nodeById.get(id)?.name || "").join(" ");
           const matches = query && `${item.name} ${memberNames}`.toLowerCase().includes(query);
-          element.classList.toggle("is-selected", item.id === state.selected);
+          element.classList.toggle("is-selected", item.id === state.inspected);
           element.classList.toggle("is-inspected", item.id === state.inspected && item.id !== state.selected);
           element.classList.toggle("is-match", Boolean(matches));
-          element.classList.toggle("is-dimmed", Boolean(selectedItem) && state.mode!=='neighborhood' && state.mode!=='path' && !related.has(item.id));
+          element.classList.toggle("is-dimmed", !chain.nodes.has(item.id));
         });
         edgeLayer.querySelectorAll(".edge").forEach(element => {
           const index = Number(element.dataset.edgeIndex);
           const relation = state.relations[index];
-          const incident = selectedItem && (relation.source === selectedItem.id || relation.target === selectedItem.id);
+          const inChain = chain.edges.has(index);
           const hovered = state.hoveredRelation && (relation.originals || [relation])
             .some(original => `${original.source}|${original.target}` === state.hoveredRelation);
-          element.classList.toggle("is-selected", index === state.selectedEdge || Boolean(incident) || Boolean(hovered));
-          element.classList.toggle("is-dimmed", Boolean(selectedItem) && state.mode!=='neighborhood' && state.mode!=='path' && !incident);
+          element.classList.toggle("is-selected", index === state.selectedEdge || Boolean(state.inspected) && inChain || Boolean(hovered));
+          element.classList.toggle("is-dimmed", !inChain);
         });
       }
 
@@ -618,12 +546,9 @@
           return result;
         }, { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
         const rect = svg.getBoundingClientRect();
-        const graphWidth = Math.max(1, bounds.maxX - bounds.minX);
-        const graphHeight = Math.max(1, bounds.maxY - bounds.minY);
-        const scale = Math.min(1.35, Math.max(0.18, Math.min((rect.width - 90) / graphWidth, (rect.height - 110) / graphHeight)));
-        state.transform.scale = scale;
-        state.transform.x = (rect.width - graphWidth * scale) / 2 - bounds.minX * scale;
-        state.transform.y = (rect.height - graphHeight * scale) / 2 - bounds.minY * scale;
+        const focused = state.positions.get(state.selected);
+        state.transform = dependencyTools.frame(bounds, rect.width, rect.height,
+          focused ? {x:focused.x+95,y:focused.y+29} : null);
         applyTransform();
       }
 
@@ -699,14 +624,18 @@
         const rect = svg.getBoundingClientRect();
         zoom(event.deltaY < 0 ? 1.12 : 0.89, event.clientX - rect.left, event.clientY - rect.top);
       }, { passive: false });
-      svg.addEventListener("click", () => {
-        if(suppressClick)return;
+      function clearInspection() {
+        explorerInteractions.cancelInspection();
         state.inspected = null;
         state.selectedEdge = null;
+        state.hoveredRelation = null;
         showPlaceholder();
-        nodeLayer.querySelectorAll(".is-inspected").forEach(e=>e.classList.remove("is-inspected"));
         updateSelectionStyles();
+      }
+      svg.addEventListener("click", () => {
+        if(!suppressClick)clearInspection();
       });
+
 
       document.getElementById("zoom-in").addEventListener("click", () => zoom(1.2));
       document.getElementById("zoom-out").addEventListener("click", () => zoom(0.82));

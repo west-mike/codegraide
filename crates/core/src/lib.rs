@@ -1,3 +1,8 @@
+mod architecture;
+pub use architecture::{
+    ARCHITECTURE_SCHEMA_VERSION, ArchitectureError, ArchitectureGroup, apply_architecture_file,
+    apply_architecture_to_calls,
+};
 mod analysis;
 mod analyzer;
 mod call_flow;

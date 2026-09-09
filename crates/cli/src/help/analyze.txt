@@ -5,7 +5,7 @@ Examples:
   codegraide analyze . --policy policy.json --format gate --gate
 
 Selection and output:
-  Python and C++ have syntax analysis. Other languages remain visible as inventory
+  Python, C++, and Rust have syntax analysis. Other languages remain visible as inventory
   only. Repeat --match for OR selection; patterns match entire repository-relative
   paths. Repeat --include-ignored for Git-ignored globs. .git, target and
   __pycache__ stay excluded. Source is read, not executed.

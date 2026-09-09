@@ -44,7 +44,13 @@ fn is_eligible(symbol: &Symbol, symbols: &BTreeMap<SymbolId, &Symbol>) -> bool {
                     .and_then(|id| symbols.get(id))
                     .is_some_and(|parent| parent.kind == SymbolKind::Module)
         }
-        SymbolKind::Namespace | SymbolKind::Struct | SymbolKind::Lambda => false,
+        SymbolKind::Namespace
+        | SymbolKind::Struct
+        | SymbolKind::Lambda
+        | SymbolKind::Enum
+        | SymbolKind::Trait
+        | SymbolKind::Union
+        | SymbolKind::TypeAlias => false,
     }
 }
 

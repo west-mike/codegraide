@@ -1,3 +1,6 @@
+use codegraide_analyzer_rust::{
+    RustDependencyResolver, resolve_rust_calls, resolve_rust_dependencies,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -7,8 +10,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use codegraide_analyzer_cpp::{
-    CppDependencyResolver, CppResolutionOptions, apply_architecture_to_resolution,
-    resolve_cpp_calls, resolve_cpp_dependencies,
+    CppDependencyResolver, CppResolutionOptions, resolve_cpp_calls, resolve_cpp_dependencies,
 };
 use codegraide_analyzer_python::{
     PythonDependencyResolver, PythonEnvironmentSelection, PythonResolutionOptions,
@@ -139,7 +141,7 @@ enum Command {
         #[arg(long, conflicts_with = "complexity_block_at")]
         no_complexity_block: bool,
 
-        /// Disable Python documentation coverage extraction and reporting
+        /// Disable documentation coverage extraction and reporting
         #[arg(long, conflicts_with = "documentation_review_below")]
         no_documentation_coverage: bool,
 
@@ -147,7 +149,7 @@ enum Command {
         #[arg(long, conflicts_with = "no_documentation_coverage")]
         include_tests: bool,
 
-        /// Require human review when Python documentation coverage is below this percentage
+        /// Require human review when documentation coverage is below this percentage
         #[arg(long, value_name = "PERCENT", value_parser = parse_percentage)]
         documentation_review_below: Option<u8>,
 
@@ -186,7 +188,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         policy: Option<PathBuf>,
 
-        /// Require human review when Python documentation coverage is below this percentage
+        /// Require human review when documentation coverage is below this percentage
         #[arg(long, value_name = "PERCENT", value_parser = parse_percentage)]
         documentation_review_below: Option<u8>,
 
@@ -323,7 +325,7 @@ enum Command {
         #[arg(value_name = "PATH", default_value = ".")]
         path: PathBuf,
 
-        /// Analyze one call language; required when Python and C++ are both present
+        /// Analyze one call language; required when multiple supported languages are present
         #[arg(long, value_enum)]
         language: Option<CallLanguageArgument>,
 
@@ -393,6 +395,7 @@ enum Command {
 enum CallLanguageArgument {
     Python,
     Cpp,
+    Rust,
 }
 
 impl CallLanguageArgument {
@@ -400,6 +403,7 @@ impl CallLanguageArgument {
         match self {
             Self::Python => "python",
             Self::Cpp => "cpp",
+            Self::Rust => "rust",
         }
     }
 }
@@ -837,6 +841,7 @@ fn run_dependencies(
         });
     let mut dependency_registry = DependencyResolverRegistry::new();
     for resolver in [
+        Box::new(RustDependencyResolver::new()) as Box<dyn DependencyResolver>,
         Box::new(CppDependencyResolver::new(CppResolutionOptions {
             compilation_database: request.compile_commands.map(Path::to_path_buf),
         })) as Box<dyn DependencyResolver>,
@@ -1912,13 +1917,15 @@ fn run_calls(terminal: &mut output::Terminal<'_>, request: &CallRequest<'_>) -> 
         None if present_languages.len() == 1 => {
             if present_languages.contains("cpp") {
                 CallLanguageArgument::Cpp
+            } else if present_languages.contains("rust") {
+                CallLanguageArgument::Rust
             } else {
                 CallLanguageArgument::Python
             }
         }
         None if present_languages.len() > 1 => {
             eprintln!(
-                "error: call analysis found Python and C++; select --language python or --language cpp"
+                "error: call analysis found multiple languages; select --language python, --language cpp, or --language rust"
             );
             return ExitCode::FAILURE;
         }
@@ -1927,18 +1934,37 @@ fn run_calls(terminal: &mut output::Terminal<'_>, request: &CallRequest<'_>) -> 
             return ExitCode::FAILURE;
         }
     };
-    if language == CallLanguageArgument::Cpp && (request.python.is_some() || request.venv.is_some())
+    if language != CallLanguageArgument::Python
+        && (request.python.is_some() || request.venv.is_some())
     {
         eprintln!("error: --python and --venv apply only to --language python");
         return ExitCode::FAILURE;
     }
-    if language == CallLanguageArgument::Python
-        && (request.compile_commands.is_some() || request.architecture.is_some())
-    {
-        eprintln!("error: --compile-commands and --architecture apply only to --language cpp");
+    if language != CallLanguageArgument::Cpp && request.compile_commands.is_some() {
+        eprintln!("error: --compile-commands applies only to --language cpp");
         return ExitCode::FAILURE;
     }
-    let (symbols, resolutions, diagnostics, language_modules) = match language {
+    let (mut symbols, mut resolutions, diagnostics, language_modules) = match language {
+        CallLanguageArgument::Rust => {
+            let dependencies = match resolve_rust_dependencies(&analysis) {
+                Ok(dependencies) => dependencies,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let resolution = resolve_rust_calls(&analysis, &dependencies);
+            (
+                resolution.symbols,
+                resolution.resolutions,
+                dependencies
+                    .diagnostics
+                    .into_iter()
+                    .chain(resolution.diagnostics)
+                    .collect(),
+                Vec::new(),
+            )
+        }
         CallLanguageArgument::Python => {
             let environment = request
                 .python
@@ -1985,13 +2011,7 @@ fn run_calls(terminal: &mut output::Terminal<'_>, request: &CallRequest<'_>) -> 
                     return ExitCode::FAILURE;
                 }
             };
-            let mut resolution = resolve_cpp_calls(&analysis, &dependencies);
-            if let Some(path) = request.architecture {
-                if let Err(error) = apply_architecture_to_resolution(path, &mut resolution) {
-                    eprintln!("error: {error}");
-                    return ExitCode::FAILURE;
-                }
-            }
+            let resolution = resolve_cpp_calls(&analysis, &dependencies);
             let diagnostics: Vec<String> = dependencies
                 .diagnostics
                 .iter()
@@ -2006,6 +2026,14 @@ fn run_calls(terminal: &mut output::Terminal<'_>, request: &CallRequest<'_>) -> 
             )
         }
     };
+    if let Some(path) = request.architecture {
+        if let Err(error) =
+            codegraide_core::apply_architecture_to_calls(path, &mut symbols, &mut resolutions)
+        {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     let graph = match analyze_call_graph_with_modules(&symbols, &resolutions, language_modules) {
         Ok(graph) => graph,
         Err(error) => {
@@ -2299,9 +2327,7 @@ fn run_comments(terminal: &mut output::Terminal<'_>, request: &CommentsRequest<'
 
 fn documentation_review_status(analysis: &RepositoryAnalysis) -> ReviewStatus {
     if analysis.review.findings.iter().any(|finding| {
-        finding
-            .rule_id
-            .starts_with("python-documentation-coverage-")
+        finding.rule_id.contains("documentation-coverage-")
             && finding.required_action == codegraide_core::RequiredAction::HumanReview
     }) {
         ReviewStatus::HumanReviewRequired
@@ -2399,11 +2425,12 @@ fn print_documentation_summary(
             ));
         }
     }
-    for finding in analysis.review.findings.iter().filter(|finding| {
-        finding
-            .rule_id
-            .starts_with("python-documentation-coverage-")
-    }) {
+    for finding in analysis
+        .review
+        .findings
+        .iter()
+        .filter(|finding| finding.rule_id.contains("documentation-coverage-"))
+    {
         terminal.line(format_args!("\nReview: {}", finding.message));
     }
 }
