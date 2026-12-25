@@ -95,6 +95,10 @@ impl ImportIndex {
             })
     }
 
+    pub fn test_may_be_imported(&self, context: &str) -> bool {
+        self.exports.test_may_be_imported(context)
+    }
+
     pub fn has_wildcard(&self, context: &str) -> bool {
         self.wildcard_scopes.contains(context)
     }

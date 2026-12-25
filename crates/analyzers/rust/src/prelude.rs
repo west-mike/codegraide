@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct PreludeIndex {
     disabled: BTreeSet<String>,
     core_only: BTreeSet<String>,
+    possible_macro_imports: BTreeSet<String>,
 }
 
 impl PreludeIndex {
@@ -26,6 +27,23 @@ impl PreludeIndex {
         for file in files(analysis) {
             for root in file_roots(&catalog, &file.path) {
                 index.attributes(&root, &file.facts.file_attributes);
+                // An extern crate can import attributes crate-wide via macro_use.
+                // Its import span covers the entire declaration, unlike a use leaf.
+                if !root.contains("::")
+                    && file
+                        .facts
+                        .dependencies
+                        .iter()
+                        .filter_map(|dependency| dependency.as_import())
+                        .any(|import| {
+                            file.facts
+                                .declaration_visibility
+                                .iter()
+                                .any(|d| d.span == import.span)
+                        })
+                {
+                    index.possible_macro_imports.insert(root.clone());
+                }
                 for symbol in &file.facts.symbols {
                     if symbol.kind == SymbolKind::Module {
                         index.attributes(
@@ -56,6 +74,13 @@ impl PreludeIndex {
                 self.core_only.insert(scope.to_owned());
             }
         }
+    }
+
+    pub fn builtin_tests_available(&self, context: &str) -> bool {
+        self.implicit_names_enabled(context)
+            && !self
+                .possible_macro_imports
+                .contains(context.split("::").next().unwrap_or_default())
     }
 
     pub fn implicit_names_enabled(&self, context: &str) -> bool {

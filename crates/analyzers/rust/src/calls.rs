@@ -47,6 +47,10 @@ pub fn resolve_rust_calls(
     let mut resolutions = vec![];
     for file in files(analysis) {
         for root in file_roots(&catalog, &file.path) {
+            let uncertain_tests = crate::test_attributes::uncertain_bodies(&file.facts, |parent| {
+                let module = qualify(&root, &crate::modules::enclosing_module(file, parent));
+                !prelude.builtin_tests_available(&module) || bindings.test_may_be_imported(&module)
+            });
             for call in &file.facts.calls {
                 let Some(id) = &call.enclosing_symbol else {
                     continue;
@@ -54,8 +58,12 @@ pub fn resolve_rust_calls(
                 let Some((source, context)) = index.source(&file.path, &root, id) else {
                     continue;
                 };
+                let mut reference = call.clone();
+                reference.preprocessing_uncertain |= uncertain_tests
+                    .iter()
+                    .any(|body| crate::scopes::contains(*body, call.span));
                 let mut outcome = if !call.syntax_complete
-                    || call.preprocessing_uncertain
+                    || reference.preprocessing_uncertain
                     || call.form == CallForm::Unknown
                 {
                     CallResolutionOutcome::Unavailable(
@@ -81,7 +89,7 @@ pub fn resolve_rust_calls(
                 resolutions.push(ProjectCallResolution {
                     source: source.clone(),
                     source_path: file.path.clone(),
-                    reference: call.clone(),
+                    reference,
                     outcome,
                 });
             }

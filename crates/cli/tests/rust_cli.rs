@@ -139,9 +139,10 @@ fn rust_gates_docs_and_all_graph_formats_share_analysis() {
             .iter()
             .any(|g| g == "domain")
     );
+    assert_eq!(report["definitions"]["call_references"], "rust-calls-v10");
     assert_eq!(
         report["definitions"]["call_resolution"],
-        "rust-call-resolution-v92"
+        "rust-call-resolution-v93"
     );
 }
 

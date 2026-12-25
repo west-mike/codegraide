@@ -53,6 +53,13 @@ pub(crate) fn expand_path(path: &str, context: &str) -> String {
     }
 }
 
+/// Import leaves can retain comments or whitespace after the final separator.
+/// Do not assume an uninterpreted name excludes the requested identifier.
+pub(crate) fn may_name(name: &str, expected: &str) -> bool {
+    let identifier = name.strip_prefix("r#").unwrap_or(name);
+    identifier == expected || !plain_identifier(identifier)
+}
+
 pub(crate) fn plain_identifier(identifier: &str) -> bool {
     let mut chars = identifier.chars();
     chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())

@@ -14,6 +14,8 @@ pub(crate) struct ExportIndex {
     uncertain_modules: BTreeSet<String>,
     entries: BTreeMap<(String, String), Vec<Entry>>,
     globs: BTreeMap<String, Vec<Entry>>,
+    non_parent_globs: BTreeSet<String>,
+    possible_test_imports: BTreeSet<String>,
 }
 struct Entry {
     access: Option<DeclarationVisibility>,
@@ -163,18 +165,53 @@ impl ExportIndex {
             };
             let module = resolution.source_module.qualified_name().to_owned();
             if import.wildcard {
+                if requested != "super" {
+                    self.non_parent_globs.insert(module.clone());
+                }
                 self.globs.entry(module).or_default().push(entry);
             } else {
                 let name = import
                     .alias
                     .as_deref()
                     .unwrap_or_else(|| requested.rsplit("::").next().unwrap_or(requested));
+                if crate::paths::may_name(name, "test") {
+                    self.possible_test_imports.insert(module.clone());
+                }
                 self.entries
                     .entry((module, name.to_owned()))
                     .or_default()
                     .push(entry);
             }
         }
+    }
+
+    pub fn test_may_be_imported(&self, module: &str) -> bool {
+        if !self.modules.contains(module)
+            || self.uncertain_modules.contains(module)
+            || self.possible_test_imports.contains(module)
+        {
+            return true;
+        }
+        if !self.globs.contains_key(module) {
+            return false;
+        }
+        // A cfg(test) module makes even its own imports conditional. If
+        // selected, super::* can still only introduce names from its parent.
+        let module = if !self.non_parent_globs.contains(module) {
+            let Some((parent, _)) = module.rsplit_once("::") else {
+                return true;
+            };
+            if self.possible_test_imports.contains(parent) {
+                return true;
+            }
+            parent
+        } else {
+            module
+        };
+        ["test", "r#test"].iter().any(|name| {
+            let paths = self.lookup(module, name, module, &mut Traversal::default(), 0);
+            paths.incomplete || !paths.targets.is_empty()
+        })
     }
 
     pub fn named_paths(&self, path: &str) -> Option<ExportPaths> {
@@ -552,6 +589,16 @@ mod traversal_tests {
 fn module_namespace_uncertain(file: &FileAnalysis, call: &codegraide_core::CallReference) -> bool {
     call.preprocessing_uncertain
         && call.enclosing_symbol.is_none()
+        // An expression macro inside a constant or static initializer cannot
+        // inject imports into the surrounding module. An inline module also
+        // has a visibility span, so never treat that span as an initializer.
+        && !file.facts.declaration_visibility.iter().any(|declaration| {
+            declaration.complete
+                && crate::scopes::contains(declaration.span, call.span)
+                && !file.facts.symbols.iter().any(|symbol| {
+                    symbol.kind == SymbolKind::Module && symbol.span == declaration.span
+                })
+        })
         && !file
             .facts
             .type_implementations

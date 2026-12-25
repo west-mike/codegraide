@@ -5,8 +5,9 @@ The analyzer reads manifests and parsed source facts as data. Production analysi
 never executes Cargo, rustc, build scripts or procedural macros. Tests use offline
 Cargo commands as independent controls.
 
-Current provenance is `rust-tree-sitter` 0.22.0, `rust-module-resolver` 0.23.0 and
-`rust-module-resolution-v23`. Call resolution remains `rust-call-resolution-v92`.
+Current provenance is `rust-tree-sitter` 0.23.0, `rust-module-resolver` 0.23.0 and
+`rust-module-resolution-v23`. Written calls use `rust-calls-v10` and
+`rust-call-resolution-v93`.
 These versions describe separate contracts; compare report provenance before
 interpreting changes between reports. Broader calls, metrics and documentation
 rules are in [Rust analysis](RUST_ANALYZER.md).
@@ -193,9 +194,9 @@ Preserved-definition evidence is distinct from exclusion evidence: derive can
 append items without replacing its input, and prelude controls affect lookup.
 Unknown attributes (including unmodeled derive helper attributes) stay uncertain.
 
-Call-source preservation is normalized during extraction, independently of target
-identity. Attributes on a call or its enclosing function, closure, implementation,
-module or file can require expansion; these set the existing language-neutral
+Call-source checks begin during extraction, independently of target identity.
+Attributes on a call or its enclosing function, closure, implementation,
+module or file can require expansion. These set the existing language-neutral
 `preprocessing_uncertain` fact before lookup. Known declaration-preserving
 attributes remain accepted. Compiler-backed tests cover rewritten caller bodies
 and a diagnostic-only control.
@@ -204,3 +205,25 @@ Checked literal module-path attributes preserve collected call bodies; their
 source ownership remains the responsibility of module resolution. The source
 check reuses module attribute decoding, including raw identifiers and inner
 attributes, instead of guessing literal syntax or module directories.
+
+### Calls in Rust tests
+
+A bare `#[test]` on a module-level function can preserve its written calls,
+including calls in closures. An enclosing `#[cfg(test)]` selects the test body
+without rewriting it. The graph describes that body when selected. It does
+not predict which tests Cargo will run.
+
+The syntax report checks named imports across the whole module, including
+aliases written after the test. The call graph additionally checks each Cargo
+root, the implicit prelude, possible macro imports and wildcard exports.
+A `use super::*` in a test module requires evidence from the parent module.
+An expression macro in a constant initializer cannot import names into the
+surrounding module. An item macro can.
+
+If a procedural attribute could take the name `test`, the graph retains
+`preprocessing_uncertain` and reports the call as unavailable. This also
+applies to qualified test attributes, unlinked files, disabled preludes and
+other possible body rewrites. The analyzer conservatively treats root
+`extern crate` declarations as potential macro imports. Ordinary call lookup
+still requires independent evidence for the target, so a conditional import
+can leave a call unresolved.

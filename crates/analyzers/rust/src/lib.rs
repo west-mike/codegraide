@@ -30,6 +30,7 @@ mod scopes;
 mod standard_members;
 mod symbol_index;
 mod syntax;
+mod test_attributes;
 mod trait_defaults;
 mod trait_visibility;
 mod type_applications;
@@ -78,7 +79,7 @@ impl RustAnalyzer {
             capabilities.insert(AnalyzerCapability::Documentation);
         }
         let descriptor = AnalyzerDescriptor {
-            id: "rust-tree-sitter".into(), language: LanguageId::new("rust"), version: "0.22.0".into(),
+            id: "rust-tree-sitter".into(), language: LanguageId::new("rust"), version: "0.23.0".into(),
             level: AnalysisLevel::Syntax, capabilities,
             documentation: documentation.then_some(DocumentationDefinition {
                 metric_id: "rust-documentation-coverage", version: "rust-documentation-coverage-v3",
@@ -86,7 +87,7 @@ impl RustAnalyzer {
             }),
             grammar: Some(GrammarDescriptor { name: "tree-sitter-rust".into(), version: "0.24.0".into() }),
             queries: ["symbols", "imports", "calls", "control-flow", "type-aliases", "source-context", "scopes", "implementations", "generic-declarations", "visibility"].iter().map(|name| QueryDescriptor {
-                name: (*name).into(), version: format!("rust-{name}-v{}", match *name { "calls" => 7, "type-aliases" => 3, "implementations" | "generic-declarations" => 2, "symbols" | "imports" => 2, _ => 1 }),
+                name: (*name).into(), version: format!("rust-{name}-v{}", match *name { "calls" => 8, "type-aliases" => 3, "implementations" | "generic-declarations" => 2, "symbols" | "imports" => 2, _ => 1 }),
             }).collect(),
             measurements: metric_specs().into_iter().map(|(concept, id, unit)| MeasurementDescriptor {
                 concept, id: id.into(), definition_version: format!("{id}-v1"), unit: unit.into(),
@@ -165,7 +166,7 @@ pub const CALL_DEFINITIONS: codegraide_core::CallAnalyzerDefinitions =
     codegraide_core::CallAnalyzerDefinitions {
         symbol_index: Some("rust-symbol-index-v2"),
         declaration_definition_linking: None,
-        call_references: Some("rust-calls-v9"),
-        call_resolution: Some("rust-call-resolution-v92"),
+        call_references: Some("rust-calls-v10"),
+        call_resolution: Some("rust-call-resolution-v93"),
         modules: None,
     };

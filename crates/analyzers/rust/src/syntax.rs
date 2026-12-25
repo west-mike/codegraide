@@ -131,16 +131,38 @@ fn call_requires_preprocessing(n: Node<'_>, source: &[u8]) -> bool {
         return true;
     }
     let mut context = Some(n);
+    let mut test_body = false;
     while let Some(node) = context {
+        let outer = attribute_nodes(node);
+        // Only module-level functions participate in the built-in test harness.
+        // A closure inside the body inherits this check. Attributes on the
+        // closure or on individual expressions are checked independently.
+        let test = node.kind() == "function_item"
+            && node.parent().is_some_and(|parent| {
+                parent.kind() == "source_file"
+                    || parent
+                        .parent()
+                        .is_some_and(|owner| owner.kind() == "mod_item")
+            })
+            && outer
+                .iter()
+                .any(|a| crate::attributes::bare_test(&text(*a, source)));
+        test_body |= test;
         let inner = children(node)
             .into_iter()
             .filter(|child| child.kind() == "inner_attribute_item");
-        if attribute_nodes(node)
-            .into_iter()
-            .chain(inner)
-            .any(|attribute| !call_attribute_preserves_source(attribute, source))
-        {
-            return true;
+        for attribute in outer.into_iter().chain(inner) {
+            let expression = text(attribute, source);
+            if test && crate::attributes::bare_test(&expression) {
+                continue;
+            }
+            // cfg(test) selects the whole test, without replacing its body.
+            if test_body && (test || node.kind() == "mod_item") && expression == "#[cfg(test)]" {
+                continue;
+            }
+            if !call_attribute_preserves_source(attribute, source, &expression) {
+                return true;
+            }
         }
         context = node.parent();
     }
@@ -149,11 +171,10 @@ fn call_requires_preprocessing(n: Node<'_>, source: &[u8]) -> bool {
 
 // Module paths select source ownership, which module resolution checks separately.
 // A checked literal path does not rewrite the body collected from that source.
-fn call_attribute_preserves_source(attribute: Node<'_>, source: &[u8]) -> bool {
-    let expression = text(attribute, source);
-    crate::attributes::preserves_definition(&expression)
+fn call_attribute_preserves_source(attribute: Node<'_>, source: &[u8], expression: &str) -> bool {
+    crate::attributes::preserves_definition(expression)
         || (attribute_name(attribute, source) == "path"
-            && crate::module_attributes::module_path(std::iter::once(expression.as_str()))
+            && crate::module_attributes::module_path(std::iter::once(expression))
                 .is_ok_and(|path| path.is_some()))
 }
 
@@ -177,6 +198,7 @@ pub(crate) fn extract(
         })
         .collect();
     e.visit(root, None, None, "", 0);
+    crate::test_attributes::mark_named_imports(&mut e.facts);
     if std::str::from_utf8(input.source).is_err() {
         e.diagnostics.push(AnalysisDiagnostic {
             severity: DiagnosticSeverity::Warning,

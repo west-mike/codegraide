@@ -1,5 +1,13 @@
 //! Conservative attribute effects, independent of parsing and name resolution.
 
+/// A candidate only. Project lookup must still rule out an imported attribute.
+pub(crate) fn bare_test(expression: &str) -> bool {
+    expression
+        .strip_prefix("#[")
+        .and_then(|body| body.strip_suffix(']'))
+        .is_some_and(|name| name.trim() == "test")
+}
+
 /// Built-in lint attributes change diagnostics, not the written implementation.
 /// Qualified, conditional and unrecognized attributes require expansion evidence.
 /// https://doc.rust-lang.org/reference/attributes/diagnostics.html
