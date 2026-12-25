@@ -1,3 +1,5 @@
+mod lines;
+pub use lines::{LINE_COUNTER_ID, LINE_COUNTER_VERSION, count_lines};
 mod documentation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -269,6 +271,12 @@ impl LanguageAnalyzer for PythonAnalyzer {
             },
             diagnostics,
             facts: AnalysisFacts {
+                callable_member_inventories: Vec::new(),
+                file_attributes: vec![],
+                lexical_scopes: vec![],
+                type_implementations: vec![],
+                generic_declarations: vec![],
+                declaration_visibility: vec![],
                 documentation_eligibility: self
                     .documentation_enabled
                     .then(|| documentation::eligibility(input.path, &extraction.symbols)),
@@ -857,6 +865,9 @@ impl<'a> Extraction<'a> {
             form: codegraide_core::CallForm::Unknown,
             receiver: None,
             receiver_type_hint: None,
+            receiver_type_span: None,
+            receiver_binding_mutable: None,
+            receiver_type_spelling: None,
             span: source_span(node),
             syntax_complete: !node.has_error(),
             preprocessing_uncertain: false,
@@ -1594,6 +1605,16 @@ fn diagnostic_key(diagnostic: &AnalysisDiagnostic) -> (usize, usize, &str, &str)
         .unwrap_or((usize::MAX, usize::MAX));
     (start, end, &diagnostic.code, &diagnostic.message)
 }
+
+/// Definition versions produced by this analyzer and its written-call resolver.
+pub const CALL_DEFINITIONS: codegraide_core::CallAnalyzerDefinitions =
+    codegraide_core::CallAnalyzerDefinitions {
+        symbol_index: None,
+        declaration_definition_linking: None,
+        call_references: None,
+        call_resolution: None,
+        modules: None,
+    };
 
 #[cfg(test)]
 mod tests {

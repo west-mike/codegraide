@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+codegraide-analyzer-rust = { path = "../analyzers/rust" }
 codegraide-core = { path = "../core" }
 codegraide-analyzer-python = { path = "../analyzers/python" }
 codegraide-analyzer-cpp = { path = "../analyzers/cpp" }

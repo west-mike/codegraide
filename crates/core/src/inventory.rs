@@ -1,3 +1,4 @@
+use crate::classification::detect_language;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -8,11 +9,13 @@ use ignore::{Walk, WalkBuilder};
 
 use crate::config::CategoryClassifier;
 use crate::error::InventoryError;
+use crate::inventory_model::RepositoryInventory;
 use crate::lines::RepositoryLineCounts;
-use crate::report::{ExtensionId, FileCategory, LanguageId, RepositoryInventory};
+use crate::source_model::{ExtensionId, FileCategory};
 
 #[derive(Debug)]
 pub struct InventoryOptions {
+    pub line_counters: crate::line_counter::LineCounterRegistry,
     pub include_ignored: Vec<String>,
     pub config_path: Option<PathBuf>,
     pub audit_ignored: bool,
@@ -22,6 +25,7 @@ pub struct InventoryOptions {
 impl Default for InventoryOptions {
     fn default() -> Self {
         Self {
+            line_counters: crate::line_counter::LineCounterRegistry::default(),
             include_ignored: Vec::new(),
             config_path: None,
             audit_ignored: false,
@@ -110,7 +114,8 @@ pub fn inventory_repository_with_options(
     }
 
     inventory.diagnostics = diagnostics;
-    inventory.line_counts = RepositoryLineCounts::analyze(root, &inventory)?;
+    inventory.line_counts =
+        RepositoryLineCounts::analyze(root, &inventory, &options.line_counters)?;
     inventory.ignored.builtin_directories = take_paths_from_mutex(builtin_directories, root)?;
     inventory.validate_invariants();
     Ok(inventory)
@@ -120,7 +125,7 @@ fn collect_ignored_boundaries(
     root: &Path,
     standard: &WalkCollection,
     builtin_directories: Arc<Mutex<BTreeSet<PathBuf>>>,
-) -> Result<crate::report::IgnoredInventory, InventoryError> {
+) -> Result<crate::inventory_model::IgnoredInventory, InventoryError> {
     let standard_directories = Arc::new(standard.directories.clone());
     let ignored_directories = Arc::new(Mutex::new(BTreeSet::new()));
     let ignored_directories_for_filter = Arc::clone(&ignored_directories);
@@ -152,7 +157,7 @@ fn collect_ignored_boundaries(
         .cloned()
         .collect::<BTreeSet<_>>();
 
-    Ok(crate::report::IgnoredInventory {
+    Ok(crate::inventory_model::IgnoredInventory {
         files: relative_paths(ignored_files, root)?,
         directories: take_paths_from_mutex(ignored_directories, root)?,
         builtin_directories: Vec::new(),
@@ -164,7 +169,7 @@ fn collect_exact_ignored(
     root: &Path,
     standard: &WalkCollection,
     builtin_directories: Arc<Mutex<BTreeSet<PathBuf>>>,
-) -> Result<crate::report::IgnoredInventory, InventoryError> {
+) -> Result<crate::inventory_model::IgnoredInventory, InventoryError> {
     let mut walker = configured_walker(root);
 
     walker.standard_filters(false).filter_entry(move |entry| {
@@ -188,7 +193,7 @@ fn collect_exact_ignored(
         .cloned()
         .collect::<BTreeSet<_>>();
 
-    Ok(crate::report::IgnoredInventory {
+    Ok(crate::inventory_model::IgnoredInventory {
         files: relative_paths(ignored_files, root)?,
         directories: relative_paths(ignored_directories, root)?,
         builtin_directories: Vec::new(),
@@ -323,25 +328,6 @@ fn record_file(path: &Path, category: FileCategory, inventory: &mut RepositoryIn
 
 fn should_ignore_directory(name: &OsStr) -> bool {
     matches!(name.to_str(), Some(".git" | "target" | "__pycache__"))
-}
-
-pub fn detect_language(path: &Path) -> Option<LanguageId> {
-    let raw_extension = path.extension()?.to_str()?;
-    if raw_extension == "C" {
-        return Some(LanguageId::new("cpp"));
-    }
-    let extension = raw_extension.to_ascii_lowercase();
-
-    let language = match extension.as_str() {
-        "py" => "python",
-        "rs" => "rust",
-        "c" => "c",
-        "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" | "tpp" | "cppm"
-        | "ixx" | "mpp" | "ccm" | "cxxm" => "cpp",
-        _ => return None,
-    };
-
-    Some(LanguageId::new(language))
 }
 
 fn extension_id(path: &Path) -> ExtensionId {

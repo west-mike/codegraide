@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+globset.workspace = true
 ignore = "=0.4.23"
 petgraph.workspace = true
 regex.workspace = true

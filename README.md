@@ -4,7 +4,7 @@ codegraide is a command-line tool for understanding codebases.
 It measures function complexity and maps dependencies and function calls, with
 graphs you can explore in your browser.
 
-Current supported languages are C++ and Python, if you want any others, feel free to develop them and make a PR!
+Current supported languages are C++, Python, and Rust, if you want any others, feel free to develop them and make a PR!
 
 I wanted developers and coding agents to have a better way to judge the code
 they're working on. If a function needs human review, test cases, documentation updates, I want to know which one,
@@ -29,7 +29,7 @@ make sure Cargo's bin directory (usually `~/.cargo/bin`) is on your `PATH`.
 
 ## Start with a repository
 
-From a Python or C++ repository, run:
+From a Python, C++, or Rust repository, run:
 
 ```sh
 codegraide analyze .
@@ -51,8 +51,8 @@ Or explore which functions call each other, with source code alongside the graph
 codegraide calls . --format html --include-source --output calls.html --open
 ```
 
-For a repository containing both Python and C++, add `--language python` or
-`--language cpp` to `calls`. Click a node to inspect it; double-click to explore
+For a repository containing multiple supported languages, add `--language python`,
+`--language cpp`, or `--language rust` to `calls`. Click a node to inspect it; double-click to explore
 its connections. It also works offline since it generates an HTML doc.
 `--include-source` puts your code inside the report.
 
@@ -86,7 +86,8 @@ Use `-h` instead of `--help` for a short option list.
 
 ## Current limits
 
-Rust and C currently have file inventory and line counts only. Call graphs
+C currently has file inventory and line counts only. Rust has syntax analysis,
+metrics, dependency graphs and conservative call resolution. Call graphs
 come from reading source code, not a compiler (intentional, might change in future); macros, dynamic calls, and parser errors can
 leave missing or uncertain connections.
 Try a smaller repository or directory first. Large C++ call graphs can use a
@@ -97,3 +98,5 @@ lot of memory.
 Found a bug or a missing connection in a graph? Open an issue with a small
 code example. Contributions for more languages are welcome too. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before starting a change.
+
+See [Rust analysis](RUST_ANALYZER.md) for Rust behavior, limitations, and examples on this codebase.

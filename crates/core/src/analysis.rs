@@ -6,17 +6,15 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 
-use crate::analyzer::{
-    AnalysisDiagnostic, AnalysisInput, AnalyzerDescriptor, AnalyzerRegistry, AnalyzerRegistryError,
-    FileAnalysis, FileAnalysisStatus,
-};
-use crate::documentation::{DocumentationCoverage, evaluate_documentation_coverage};
+use crate::analyzer::{AnalysisDiagnostic, AnalysisInput};
+use crate::analyzer_registry::{AnalyzerRegistry, AnalyzerRegistryError};
+use crate::documentation::evaluate_documentation_coverage;
+use crate::documentation_model::DocumentationCoverage;
 use crate::error::InventoryError;
-use crate::inventory::{InventoryOptions, detect_language, inventory_repository_with_options};
-use crate::report::{FileCategory, LanguageId};
-use crate::review::{
-    ReviewEvaluation, ReviewOptions, ReviewPolicy, ReviewPolicyError, evaluate_review,
-};
+use crate::inventory::{InventoryOptions, inventory_repository_with_options};
+use crate::review::{ReviewPolicyError, evaluate_review};
+use crate::review_model::{ReviewEvaluation, ReviewOptions, ReviewPolicy};
+use crate::source_model::{FileCategory, LanguageId};
 
 #[derive(Debug, Clone)]
 pub struct AnalysisOptions {
@@ -41,57 +39,8 @@ impl Default for AnalysisOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum AnalysisTargetKind {
-    Directory,
-    File,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct AnalysisSelection {
-    pub root: PathBuf,
-    pub target_kind: AnalysisTargetKind,
-    pub match_patterns: Vec<String>,
-    pub selected_files: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct LanguageAnalysisCounts {
-    pub analyzed: usize,
-    pub successful: usize,
-    pub partial: usize,
-    pub failed: usize,
-}
-
-impl LanguageAnalysisCounts {
-    fn record(&mut self, status: FileAnalysisStatus) {
-        self.analyzed += 1;
-        match status {
-            FileAnalysisStatus::Successful => self.successful += 1,
-            FileAnalysisStatus::Partial => self.partial += 1,
-            FileAnalysisStatus::Failed => self.failed += 1,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct AnalyzerRun {
-    pub descriptor: AnalyzerDescriptor,
-    pub counts: LanguageAnalysisCounts,
-    pub files: Vec<FileAnalysis>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RepositoryAnalysis {
-    pub selection: AnalysisSelection,
-    pub inventoried_files: usize,
-    pub inventory_languages: BTreeMap<LanguageId, usize>,
-    pub inventory_only_languages: BTreeMap<LanguageId, usize>,
-    pub analyzers: Vec<AnalyzerRun>,
-    pub diagnostics: Vec<AnalysisDiagnostic>,
-    pub documentation_coverage: DocumentationCoverage,
-    pub review: ReviewEvaluation,
-}
+pub use crate::analysis_model::{AnalyzerRun, LanguageAnalysisCounts};
+pub use crate::repository_model::{AnalysisSelection, AnalysisTargetKind, RepositoryAnalysis};
 
 #[derive(Debug)]
 pub enum AnalysisError {
@@ -186,6 +135,12 @@ fn analyze_directory(
 
     let matchers = compile_matchers(&options.match_patterns)?;
     let all_files = all_inventory_files(&inventory);
+    let mut inventory_languages = BTreeMap::new();
+    for path in &all_files {
+        if let Some(language) = registry.language_for_path(path) {
+            *inventory_languages.entry(language).or_default() += 1;
+        }
+    }
     let mut selected_files = all_files
         .into_iter()
         .filter(|path| {
@@ -209,10 +164,9 @@ fn analyze_directory(
         match_patterns: options.match_patterns.clone(),
         selected_files: selected_files.clone(),
     };
-    let inventory_languages = inventory.files_by_language.clone();
     let mut sources = Vec::new();
     for relative_path in selected_files {
-        let Some(language) = detect_language(&relative_path) else {
+        let Some(language) = registry.language_for_path(&relative_path) else {
             continue;
         };
         if !registry.analyzer_for(&language) {
@@ -235,7 +189,6 @@ fn analyze_directory(
         sources,
         registry,
     );
-    record_ambiguous_cpp_extension_diagnostic(&mut result);
     if result
         .analyzers
         .iter()
@@ -288,7 +241,7 @@ fn analyze_file(
         )));
     }
 
-    let language = detect_language(path).ok_or_else(|| {
+    let language = registry.language_for_path(path).ok_or_else(|| {
         AnalysisError::invalid_input(format!(
             "explicit file {} has no supported language",
             path.display()
@@ -329,7 +282,6 @@ fn analyze_file(
         vec![(relative_path, language, source)],
         registry,
     );
-    record_ambiguous_cpp_extension_diagnostic(&mut result);
     finalize_analysis(
         &mut result,
         options.documentation_coverage,
@@ -338,33 +290,6 @@ fn analyze_file(
     )
     .map_err(AnalysisError::ReviewPolicy)?;
     Ok(result)
-}
-
-fn record_ambiguous_cpp_extension_diagnostic(analysis: &mut RepositoryAnalysis) {
-    let count = analysis
-        .analyzers
-        .iter()
-        .filter(|run| run.descriptor.language.as_str() == "cpp")
-        .flat_map(|run| &run.files)
-        .filter(|file| {
-            file.path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension == "C" || extension.eq_ignore_ascii_case("h"))
-        })
-        .count();
-    if count == 0 {
-        return;
-    }
-
-    analysis.diagnostics.push(AnalysisDiagnostic {
-        severity: crate::analyzer::DiagnosticSeverity::Warning,
-        code: "ambiguous-c-cpp-extension-grammar".to_owned(),
-        message: format!(
-            "{count} selected .C/.h/.H file(s) were parsed with the C++ grammar; these extensions can also contain C or shared C/C++ code"
-        ),
-        span: None,
-    });
 }
 
 fn finalize_analysis(
@@ -412,7 +337,7 @@ pub fn analyze_source_files(
     let sources = sources
         .into_iter()
         .filter_map(|(path, source)| {
-            let language = detect_language(&path)?;
+            let language = registry.language_for_path(&path)?;
             *languages.entry(language.clone()).or_default() += 1;
             Some((path, language, source))
         })
@@ -477,6 +402,10 @@ fn run_analyzers(
         run.files.sort_by(|left, right| left.path.cmp(&right.path));
     }
 
+    let diagnostics = analyzers
+        .iter()
+        .flat_map(|run| registry.repository_diagnostics(&run.descriptor.language, &run.files))
+        .collect();
     let documentation_coverage = DocumentationCoverage::disabled(&selection.selected_files);
     RepositoryAnalysis {
         selection,
@@ -484,13 +413,13 @@ fn run_analyzers(
         inventory_languages,
         inventory_only_languages,
         analyzers,
-        diagnostics: Vec::new(),
+        diagnostics,
         documentation_coverage,
         review: ReviewEvaluation {
-            status: crate::review::ReviewStatus::HumanReviewRequired,
+            status: crate::review_model::ReviewStatus::HumanReviewRequired,
             policy: ReviewPolicy::resolve(&ReviewOptions::default())
                 .expect("built-in review policy is valid"),
-            coverage: crate::review::ReviewCoverage {
+            coverage: crate::review_model::ReviewCoverage {
                 selected_language_files: 0,
                 unsupported_selected_files: 0,
                 analyzed_files: 0,
@@ -507,7 +436,7 @@ fn run_analyzers(
     }
 }
 
-fn all_inventory_files(inventory: &crate::report::RepositoryInventory) -> Vec<PathBuf> {
+fn all_inventory_files(inventory: &crate::inventory_model::RepositoryInventory) -> Vec<PathBuf> {
     let mut files = BTreeSet::new();
     for category in FileCategory::ALL {
         files.extend(inventory.category_files(category).iter().cloned());

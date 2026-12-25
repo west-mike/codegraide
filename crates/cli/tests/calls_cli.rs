@@ -84,7 +84,7 @@ fn call_json_resolves_conservative_local_patterns_and_boundaries() {
     let report: Value = serde_json::from_slice(&output.stdout).expect("call JSON");
 
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(report["report_schema_version"], "0.2.0");
+    assert_eq!(report["report_schema_version"], "0.4.0");
     assert_eq!(report["definitions"]["graph"], "call-graph-v2");
     assert_eq!(report["coverage"]["total_calls"], 9);
     assert_eq!(report["coverage"]["exact_calls"], 7);
@@ -157,16 +157,31 @@ fn call_renderers_and_focus_use_the_dedicated_explorer() {
     assert!(html_stdout.contains("Show details"));
     assert!(html_stdout.contains(".center{grid-column:2}"));
     assert!(html_stdout.contains("function wheelZoomDelta(e)"));
-    assert!(html_stdout.contains("Math.abs(e.deltaY)>=Math.abs(e.deltaX)"));
+    assert!(
+        html_stdout
+            .split_whitespace()
+            .collect::<String>()
+            .contains("Math.abs(e.deltaY)>=Math.abs(e.deltaX)")
+    );
     assert!(html_stdout.contains("Clear search"));
     assert!(!html_stdout.contains("Search navigator"));
     assert!(html_stdout.contains("id=\"depthSlider\" type=\"range\" min=\"1\" max=\"10\""));
-    assert!(html_stdout.contains("'FUNCTION CALLS'"));
+    assert!(html_stdout.contains("FUNCTION CALLS"));
     assert!(html_stdout.contains(".graph-node{cursor:pointer"));
     assert!(html_stdout.contains("Reset layout"));
-    assert!(html_stdout.contains("e.clientX,e.clientY"));
+    assert!(
+        html_stdout
+            .split_whitespace()
+            .collect::<String>()
+            .contains("e.clientX,e.clientY")
+    );
     assert!(!html_stdout.contains("useful matches per column"));
-    assert!(html_stdout.contains("noticeTimer=setTimeout"));
+    assert!(
+        html_stdout
+            .split_whitespace()
+            .collect::<String>()
+            .contains("noticeTimer=setTimeout")
+    );
     assert!(html_stdout.contains(".truncated{position:absolute;top:38px"));
     assert!(html_stdout.contains("Unnamed and unparsed symbols"));
     assert!(html_stdout.contains("Tests and vendor code"));

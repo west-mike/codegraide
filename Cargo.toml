@@ -4,6 +4,7 @@ members = [
     "crates/cli",
     "crates/analyzers/python",
     "crates/analyzers/cpp",
+    "crates/analyzers/rust",
 ]
 resolver = "3"
 
@@ -24,3 +25,4 @@ tree-sitter = "=0.26.11"
 tree-sitter-python = "=0.25.0"
 tree-sitter-cpp = "=0.23.4"
 tempfile = "=3.27.0"
+tree-sitter-rust = "=0.24.0"

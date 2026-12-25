@@ -82,6 +82,7 @@ impl DependencyResolver for CppDependencyResolver {
             .map_err(|error| DependencyResolverError::new(error.to_string()))?;
         let summary = resolution.summary;
         Ok(ResolvedProjectDependencies {
+            namespace_bindings: vec![],
             local_units: resolution.local_modules,
             resolutions: resolution.resolutions,
             context_coverage: vec![DependencyResolutionContextCoverage {

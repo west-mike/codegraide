@@ -59,6 +59,168 @@ impl Builder<'_> {
         }
         self.item(n, kind, text, children)
     }
+    fn conditional_statement(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
+        let mut children = self.field(n, "initializer", depth);
+        if let Some(condition) = n.child_by_field_name("condition") {
+            let value = self.walk(condition, depth + 1);
+            children.push(self.item(condition, K::Condition, self.text(condition), vec![value]));
+        }
+        let mut branches = Vec::new();
+        for (field, label) in [
+            ("consequence", "Then"),
+            ("alternative", "Else · alternative"),
+        ] {
+            if let Some(branch) = n.child_by_field_name(field) {
+                let value = self.walk(branch, depth + 1);
+                let label = if field == "alternative"
+                    && branch
+                        .named_child(0)
+                        .is_some_and(|child| child.kind() == "if_statement")
+                {
+                    "Else if · alternative"
+                } else {
+                    label
+                };
+                branches.push(self.item(branch, K::Branch, label, vec![value]));
+            }
+        }
+        if n.child_by_field_name("alternative").is_none() {
+            branches.push(self.item(n, K::Branch, "Otherwise · continue after if", vec![]));
+        }
+        children.push(self.item(n, K::Alternatives, "Choose a branch", branches));
+        self.item(n, K::Sequence, "If", children)
+    }
+
+    fn loop_statement(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
+        let mut before = Vec::new();
+        if n.kind() == "for_statement" {
+            before.extend(self.field(n, "initializer", depth));
+        }
+        if n.kind() == "for_range_loop" {
+            before.extend(self.field(n, "right", depth));
+        }
+        let mut repeated = Vec::new();
+        if n.kind() == "do_statement" {
+            repeated.extend(self.field(n, "body", depth));
+        }
+        if let Some(condition) = n.child_by_field_name("condition") {
+            let flow = self.walk(condition, depth + 1);
+            repeated.push(self.item(
+                condition,
+                K::Condition,
+                "Check before each iteration (after body for do-while)",
+                vec![flow],
+            ));
+        }
+        if n.kind() != "do_statement" {
+            repeated.extend(self.field(n, "body", depth));
+        }
+        repeated.extend(self.field(n, "update", depth));
+        let label = if n.kind() == "for_range_loop" {
+            "For each item · repeats; zero iterations possible"
+        } else if n.kind() == "do_statement" {
+            "Do-while · body runs before condition"
+        } else {
+            "Loop · repeat while condition holds (or until an exit if no condition)"
+        };
+        let header = n
+            .child_by_field_name("body")
+            .map(|body| {
+                String::from_utf8_lossy(&self.source[n.start_byte()..body.start_byte()])
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        before.push(self.item(n, K::Loop, format!("{label} · {header}"), repeated));
+        self.item(n, K::Sequence, "Loop setup", before)
+    }
+
+    fn switch_statement(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
+        let mut children = self.field(n, "condition", depth);
+        if let Some(body) = n.child_by_field_name("body") {
+            let cases = Self::named(body)
+                .into_iter()
+                .map(|c| self.walk(c, depth + 1))
+                .collect();
+            children.push(self.item(
+                body,
+                K::Alternatives,
+                "Switch alternatives · cases may fall through until break/return",
+                cases,
+            ));
+        }
+        self.item(n, K::Sequence, "Switch", children)
+    }
+
+    fn conditional_expression(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
+        let mut children = Vec::new();
+        if let Some(condition) = n.child_by_field_name("condition") {
+            let value = self.walk(condition, depth + 1);
+            children.push(self.item(condition, K::Condition, self.text(condition), vec![value]));
+        }
+        let mut branches = Vec::new();
+        for (field, label) in [
+            ("consequence", "If true"),
+            ("alternative", "If false · alternative"),
+        ] {
+            if let Some(c) = n.child_by_field_name(field) {
+                let flow = self.walk(c, depth + 1);
+                branches.push(self.item(
+                    c,
+                    K::Branch,
+                    format!("{label} · {}", self.text(c)),
+                    vec![flow],
+                ));
+            }
+        }
+        children.push(self.item(n, K::Alternatives, "Conditional expression", branches));
+        self.item(n, K::Sequence, "Test condition first", children)
+    }
+
+    fn binary_expression(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
+        let op = n
+            .child_by_field_name("operator")
+            .map(|x| self.text(x))
+            .unwrap_or_default();
+        if op == "&&" || op == "||" {
+            let mut children = self.field(n, "left", depth);
+            if let Some(right) = n.child_by_field_name("right") {
+                let flow = self.walk(right, depth + 1);
+                children.push(self.item(right,K::Branch,format!("Right operand only if left is {} for built-in {op}; overloaded operator may evaluate both",if op=="&&" {"true"} else {"false"}),vec![flow]));
+            }
+            self.item(
+                n,
+                K::Sequence,
+                "Short-circuit candidate · operator overload not resolved",
+                children,
+            )
+        } else {
+            self.group(n, K::Unspecified, "Operand order not established", depth)
+        }
+    }
+
+    fn call_expression(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
+        let mut operands = Vec::new();
+        if let Some(function) = n.child_by_field_name("function") {
+            operands.push(self.walk(function, depth + 1));
+        }
+        if let Some(arguments) = n.child_by_field_name("arguments") {
+            for arg in Self::named(arguments) {
+                operands.push(self.walk(arg, depth + 1));
+            }
+        }
+        let evaluation = self.item(
+            n,
+            K::Unspecified,
+            "Evaluate callee/arguments · relative order not established",
+            operands,
+        );
+        let call = self.item(n, K::Call, self.text(n), vec![]);
+        self.item(n, K::Sequence, "Call", vec![evaluation, call])
+    }
+
     fn walk(&mut self, n: Node<'_>, depth: usize) -> CallFlow {
         if depth > 60 || self.remaining == 0 {
             return self.item(n, K::Unsupported, "Structure limit reached", vec![]);
@@ -69,103 +231,11 @@ impl Builder<'_> {
         }
         match n.kind() {
             "compound_statement" => self.group(n, K::Sequence, "Source sequence", depth),
-            "if_statement" => {
-                let mut children = self.field(n, "initializer", depth);
-                if let Some(condition) = n.child_by_field_name("condition") {
-                    let value = self.walk(condition, depth + 1);
-                    children.push(self.item(
-                        condition,
-                        K::Condition,
-                        self.text(condition),
-                        vec![value],
-                    ));
-                }
-                let mut branches = Vec::new();
-                for (field, label) in [
-                    ("consequence", "Then"),
-                    ("alternative", "Else · alternative"),
-                ] {
-                    if let Some(branch) = n.child_by_field_name(field) {
-                        let value = self.walk(branch, depth + 1);
-                        let label = if field == "alternative"
-                            && branch
-                                .named_child(0)
-                                .is_some_and(|child| child.kind() == "if_statement")
-                        {
-                            "Else if · alternative"
-                        } else {
-                            label
-                        };
-                        branches.push(self.item(branch, K::Branch, label, vec![value]));
-                    }
-                }
-                if n.child_by_field_name("alternative").is_none() {
-                    branches.push(self.item(n, K::Branch, "Otherwise · continue after if", vec![]));
-                }
-                children.push(self.item(n, K::Alternatives, "Choose a branch", branches));
-                self.item(n, K::Sequence, "If", children)
-            }
+            "if_statement" => self.conditional_statement(n, depth),
             "for_statement" | "for_range_loop" | "while_statement" | "do_statement" => {
-                let mut before = Vec::new();
-                if n.kind() == "for_statement" {
-                    before.extend(self.field(n, "initializer", depth));
-                }
-                if n.kind() == "for_range_loop" {
-                    before.extend(self.field(n, "right", depth));
-                }
-                let mut repeated = Vec::new();
-                if n.kind() == "do_statement" {
-                    repeated.extend(self.field(n, "body", depth));
-                }
-                if let Some(condition) = n.child_by_field_name("condition") {
-                    let flow = self.walk(condition, depth + 1);
-                    repeated.push(self.item(
-                        condition,
-                        K::Condition,
-                        "Check before each iteration (after body for do-while)",
-                        vec![flow],
-                    ));
-                }
-                if n.kind() != "do_statement" {
-                    repeated.extend(self.field(n, "body", depth));
-                }
-                repeated.extend(self.field(n, "update", depth));
-                let label = if n.kind() == "for_range_loop" {
-                    "For each item · repeats; zero iterations possible"
-                } else if n.kind() == "do_statement" {
-                    "Do-while · body runs before condition"
-                } else {
-                    "Loop · repeat while condition holds (or until an exit if no condition)"
-                };
-                let header = n
-                    .child_by_field_name("body")
-                    .map(|body| {
-                        String::from_utf8_lossy(&self.source[n.start_byte()..body.start_byte()])
-                            .trim()
-                            .chars()
-                            .take(200)
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default();
-                before.push(self.item(n, K::Loop, format!("{label} · {header}"), repeated));
-                self.item(n, K::Sequence, "Loop setup", before)
+                self.loop_statement(n, depth)
             }
-            "switch_statement" => {
-                let mut children = self.field(n, "condition", depth);
-                if let Some(body) = n.child_by_field_name("body") {
-                    let cases = Self::named(body)
-                        .into_iter()
-                        .map(|c| self.walk(c, depth + 1))
-                        .collect();
-                    children.push(self.item(
-                        body,
-                        K::Alternatives,
-                        "Switch alternatives · cases may fall through until break/return",
-                        cases,
-                    ));
-                }
-                self.item(n, K::Sequence, "Switch", children)
-            }
+            "switch_statement" => self.switch_statement(n, depth),
             "case_statement" => self.group(
                 n,
                 K::Branch,
@@ -185,75 +255,9 @@ impl Builder<'_> {
                 self.item(n, K::Exit, "Break · leave enclosing loop/switch", vec![])
             }
             "continue_statement" => self.item(n, K::Exit, "Continue · next loop iteration", vec![]),
-            "conditional_expression" => {
-                let mut children = Vec::new();
-                if let Some(condition) = n.child_by_field_name("condition") {
-                    let value = self.walk(condition, depth + 1);
-                    children.push(self.item(
-                        condition,
-                        K::Condition,
-                        self.text(condition),
-                        vec![value],
-                    ));
-                }
-                let mut branches = Vec::new();
-                for (field, label) in [
-                    ("consequence", "If true"),
-                    ("alternative", "If false · alternative"),
-                ] {
-                    if let Some(c) = n.child_by_field_name(field) {
-                        let flow = self.walk(c, depth + 1);
-                        branches.push(self.item(
-                            c,
-                            K::Branch,
-                            format!("{label} · {}", self.text(c)),
-                            vec![flow],
-                        ));
-                    }
-                }
-                children.push(self.item(n, K::Alternatives, "Conditional expression", branches));
-                self.item(n, K::Sequence, "Test condition first", children)
-            }
-            "binary_expression" => {
-                let op = n
-                    .child_by_field_name("operator")
-                    .map(|x| self.text(x))
-                    .unwrap_or_default();
-                if op == "&&" || op == "||" {
-                    let mut children = self.field(n, "left", depth);
-                    if let Some(right) = n.child_by_field_name("right") {
-                        let flow = self.walk(right, depth + 1);
-                        children.push(self.item(right,K::Branch,format!("Right operand only if left is {} for built-in {op}; overloaded operator may evaluate both",if op=="&&" {"true"} else {"false"}),vec![flow]));
-                    }
-                    self.item(
-                        n,
-                        K::Sequence,
-                        "Short-circuit candidate · operator overload not resolved",
-                        children,
-                    )
-                } else {
-                    self.group(n, K::Unspecified, "Operand order not established", depth)
-                }
-            }
-            "call_expression" => {
-                let mut operands = Vec::new();
-                if let Some(function) = n.child_by_field_name("function") {
-                    operands.push(self.walk(function, depth + 1));
-                }
-                if let Some(arguments) = n.child_by_field_name("arguments") {
-                    for arg in Self::named(arguments) {
-                        operands.push(self.walk(arg, depth + 1));
-                    }
-                }
-                let evaluation = self.item(
-                    n,
-                    K::Unspecified,
-                    "Evaluate callee/arguments · relative order not established",
-                    operands,
-                );
-                let call = self.item(n, K::Call, self.text(n), vec![]);
-                self.item(n, K::Sequence, "Call", vec![evaluation, call])
-            }
+            "conditional_expression" => self.conditional_expression(n, depth),
+            "binary_expression" => self.binary_expression(n, depth),
+            "call_expression" => self.call_expression(n, depth),
             "initializer_list" | "new_expression" | "compound_literal_expression" => self.group(
                 n,
                 K::Unsupported,

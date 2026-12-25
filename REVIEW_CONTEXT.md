@@ -1,6 +1,6 @@
 # Git review context
 
-`review-context` assembles source evidence for a Python/C++ commit comparison, including mixed projects. It does
+`review-context` assembles source evidence for a Python/C++/Rust commit comparison, including mixed projects. It does
 not predict bugs, recommend tests, or run the inspected repository.
 
 ```sh
@@ -173,8 +173,8 @@ Invalid analyzer source locations and missing call endpoints produce explicit
 diagnostics. A missing local target is marked unavailable instead of retaining
 an exact relationship without a usable reference.
 
-Python and C++ are supported automatically, including mixed snapshots. The JSON
-`language` field is `python`, `cpp`, `mixed`, or `none`; symbols and analyzer
+Python, C++, and Rust are supported automatically, including mixed snapshots. The JSON
+`language` field is `python`, `cpp`, `rust`, `mixed`, or `none`; symbols and analyzer
 provenance also include their own `language`. Provenance includes analyzers used
 in either revision, including a language deleted in the head. Calls and lexical
 supporting types remain within their language.
@@ -192,7 +192,7 @@ are not inferred.
 C++ macro expansion,
 conditional compilation, template instantiation and runtime dispatch are not
 modeled. Tracked generated files are included if they have a supported C++
-or Python extension; untracked files, symlinks and submodules are not followed. `.h`, `.H`
+or Python/Rust extension; untracked files, symlinks and submodules are not followed. `.h`, `.H`
 and `.C` use the C++ grammar even though these extensions can also represent C.
 Parser recovery diagnostics and unsupported-file counts are preserved. C++
 namespace extents can be recovered from written braces only when conditional
@@ -203,3 +203,13 @@ with no changed function records does not establish that the comparison is safe.
 
 Exit status is 0 for a generated report (including explicit omissions or parser
 uncertainty), 1 for operational errors, and Clap's 2 for invalid CLI arguments.
+
+Rust snapshot resolution reads committed Cargo.toml files and written module declarations without executing Cargo. It shares the normal Rust call resolver and its explicit uncertainty. See [Rust analysis](RUST_ANALYZER.md).
+
+### Large changes
+
+`changes` retains the complete cheap reference index even when `--max-symbols`
+omits bodies. Named callable changes are selected across files before closures.
+The symbol/edge/code limits still bound expanded context. Use an omitted before
+or after reference with `--symbol` for a fresh bounded neighborhood, or `--body`
+for source retrieval; the index is not a claim that every body was reviewed.

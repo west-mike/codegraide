@@ -1,145 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use crate::analysis::AnalyzerRun;
-use crate::analyzer::{
-    AnalyzerCapability, DocumentationStatus, FileAnalysisStatus, SourceSpan, SymbolKind,
+use crate::analysis_model::AnalyzerRun;
+use crate::analyzer::{AnalyzerCapability, DocumentationStatus, FileAnalysisStatus};
+use crate::classification::detect_language;
+
+pub use crate::documentation_model::{
+    DOCUMENTATION_COVERAGE_DEFINITION_VERSION, DocumentationCounts, DocumentationCoverage,
+    DocumentationCoverageStatus, DocumentationDefinition, DocumentationEligibility,
+    DocumentationFileCoverage, DocumentationSymbol,
 };
-use crate::inventory::detect_language;
-
-pub const DOCUMENTATION_COVERAGE_DEFINITION_VERSION: &str = "documentation-coverage-v1";
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct DocumentationDefinition {
-    pub metric_id: &'static str,
-    pub version: &'static str,
-    pub display_name: &'static str,
-}
-
-#[derive(Debug, Clone, Default, Eq, PartialEq)]
-pub struct DocumentationEligibility {
-    pub is_test: bool,
-    pub symbols: BTreeSet<crate::SymbolId>,
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub enum DocumentationCoverageStatus {
-    Disabled,
-    NotApplicable,
-    Complete,
-    Partial,
-}
-
-impl DocumentationCoverageStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::NotApplicable => "not-applicable",
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct DocumentationCounts {
-    pub eligible: usize,
-    pub documented: usize,
-    pub missing: usize,
-    pub unavailable: usize,
-}
-
-impl DocumentationCounts {
-    pub fn measured(self) -> usize {
-        self.documented + self.missing
-    }
-
-    pub fn coverage_basis_points(self) -> Option<u16> {
-        let measured = self.measured();
-        (measured > 0).then(|| ((self.documented * 10_000) / measured) as u16)
-    }
-
-    fn record(&mut self, status: DocumentationStatus) {
-        self.eligible += 1;
-        match status {
-            DocumentationStatus::Documented => self.documented += 1,
-            DocumentationStatus::Missing => self.missing += 1,
-            DocumentationStatus::Unavailable => self.unavailable += 1,
-        }
-    }
-
-    fn add(&mut self, other: Self) {
-        self.eligible += other.eligible;
-        self.documented += other.documented;
-        self.missing += other.missing;
-        self.unavailable += other.unavailable;
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DocumentationSymbol {
-    pub path: PathBuf,
-    pub symbol_id: String,
-    pub qualified_name: String,
-    pub kind: SymbolKind,
-    pub span: SourceSpan,
-    pub docstring_span: Option<SourceSpan>,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DocumentationFileCoverage {
-    pub path: PathBuf,
-    pub status: FileAnalysisStatus,
-    pub counts: DocumentationCounts,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DocumentationCoverage {
-    pub definition: Option<DocumentationDefinition>,
-    pub language: Option<crate::LanguageId>,
-    pub definition_version: &'static str,
-    pub status: DocumentationCoverageStatus,
-    pub applicable_files: usize,
-    pub skipped_test_files: usize,
-    pub unsupported_selected_files: usize,
-    pub counts: DocumentationCounts,
-    pub by_kind: BTreeMap<SymbolKind, DocumentationCounts>,
-    pub files: Vec<DocumentationFileCoverage>,
-    pub missing_symbols: Vec<DocumentationSymbol>,
-    pub unavailable_symbols: Vec<DocumentationSymbol>,
-}
-
-impl DocumentationCoverage {
-    pub fn disabled(_selected_files: &[PathBuf]) -> Self {
-        Self {
-            definition: None,
-            language: None,
-            definition_version: DOCUMENTATION_COVERAGE_DEFINITION_VERSION,
-            status: DocumentationCoverageStatus::Disabled,
-            applicable_files: 0,
-            skipped_test_files: 0,
-            unsupported_selected_files: 0,
-            counts: DocumentationCounts::default(),
-            by_kind: BTreeMap::new(),
-            files: Vec::new(),
-            missing_symbols: Vec::new(),
-            unavailable_symbols: Vec::new(),
-        }
-    }
-
-    pub fn threshold_is_met(&self, threshold_percent: u8) -> Option<bool> {
-        if self.status != DocumentationCoverageStatus::Complete
-            || self.counts.measured() == 0
-            || self.counts.unavailable > 0
-        {
-            return None;
-        }
-        Some(
-            self.counts.documented * 100 >= usize::from(threshold_percent) * self.counts.measured(),
-        )
-    }
-}
 
 pub fn evaluate_documentation_coverage(
     enabled: bool,
@@ -151,25 +21,9 @@ pub fn evaluate_documentation_coverage(
         return DocumentationCoverage::disabled(selected_files);
     }
 
-    let documentation_languages = analyzers
-        .iter()
-        .filter(|run| {
-            run.descriptor
-                .capabilities
-                .contains(&AnalyzerCapability::Documentation)
-        })
-        .map(|run| run.descriptor.language.clone())
-        .collect::<BTreeSet<_>>();
-    let unsupported_selected_files = selected_files
-        .iter()
-        .filter(|path| {
-            detect_language(path)
-                .is_some_and(|language| !documentation_languages.contains(&language))
-        })
-        .count();
-
     let definitions = analyzers
         .iter()
+        .filter(|run| !run.files.is_empty())
         .filter(|run| {
             run.descriptor
                 .capabilities
@@ -194,9 +48,10 @@ pub fn evaluate_documentation_coverage(
         status: DocumentationCoverageStatus::NotApplicable,
         applicable_files: 0,
         skipped_test_files: 0,
-        unsupported_selected_files,
+        unsupported_selected_files: unsupported_documentation_files(selected_files, analyzers),
         counts: DocumentationCounts::default(),
         by_kind: BTreeMap::new(),
+        by_audience: BTreeMap::new(),
         files: Vec::new(),
         missing_symbols: Vec::new(),
         unavailable_symbols: Vec::new(),
@@ -214,6 +69,24 @@ pub fn evaluate_documentation_coverage(
                 incomplete = true;
                 continue;
             };
+            for symbol in file
+                .facts
+                .symbols
+                .iter()
+                .filter(|symbol| eligibility.symbols.contains(&symbol.id))
+            {
+                let audience = eligibility
+                    .audiences
+                    .get(&symbol.id)
+                    .copied()
+                    .unwrap_or(crate::analyzer::DocumentationAudience::Unclassified);
+                coverage.by_audience.entry(audience).or_default().record(
+                    symbol
+                        .documentation
+                        .as_ref()
+                        .map_or(DocumentationStatus::Unavailable, |doc| doc.status),
+                );
+            }
             if !include_tests && eligibility.is_test {
                 coverage.skipped_test_files += 1;
                 continue;
@@ -227,6 +100,12 @@ pub fn evaluate_documentation_coverage(
                 .iter()
                 .filter(|symbol| eligibility.symbols.contains(&symbol.id))
             {
+                if !include_tests
+                    && eligibility.audiences.get(&symbol.id)
+                        == Some(&crate::analyzer::DocumentationAudience::Test)
+                {
+                    continue;
+                }
                 let documentation = symbol.documentation.as_ref();
                 let status = documentation
                     .map(|documentation| documentation.status)
@@ -262,7 +141,16 @@ pub fn evaluate_documentation_coverage(
                 }
             }
             // An invalid eligibility ID must never make an incomplete metric pass.
-            incomplete |= file_counts.eligible != eligibility.symbols.len();
+            let expected = eligibility
+                .symbols
+                .iter()
+                .filter(|id| {
+                    include_tests
+                        || eligibility.audiences.get(*id)
+                            != Some(&crate::analyzer::DocumentationAudience::Test)
+                })
+                .count();
+            incomplete |= file_counts.eligible != expected;
             coverage.counts.add(file_counts);
             coverage.files.push(DocumentationFileCoverage {
                 path: file.path.clone(),
@@ -287,6 +175,40 @@ pub fn evaluate_documentation_coverage(
         .unavailable_symbols
         .sort_by(documentation_symbol_order);
     coverage
+}
+
+// Analyzer evidence is authoritative for a file, including application-defined
+// languages and extension overrides. Recognition is only a fallback without facts.
+fn unsupported_documentation_files(selected_files: &[PathBuf], analyzers: &[AnalyzerRun]) -> usize {
+    let mut file_support = BTreeMap::new();
+    let mut documentation_languages = BTreeSet::new();
+    for run in analyzers {
+        let supported = run
+            .descriptor
+            .capabilities
+            .contains(&AnalyzerCapability::Documentation);
+        if supported {
+            documentation_languages.insert(&run.descriptor.language);
+        }
+        for file in &run.files {
+            file_support
+                .entry(file.path.as_path())
+                .and_modify(|available| *available |= supported)
+                .or_insert(supported);
+        }
+    }
+    selected_files
+        .iter()
+        .filter(|path| {
+            file_support.get(path.as_path()).map_or_else(
+                || {
+                    detect_language(path)
+                        .is_some_and(|language| !documentation_languages.contains(&language))
+                },
+                |supported| !supported,
+            )
+        })
+        .count()
 }
 
 fn documentation_symbol_order(

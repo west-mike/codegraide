@@ -8,7 +8,7 @@ Examples:
   codegraide dependencies . --format dot > dependencies.dot
 
 Languages and selectors:
-  Installed dependency languages: python and cpp. Omit --language to analyze all
+  Installed dependency languages: python, cpp and rust. Omit --language to analyze all
   present languages, or repeat it to select several. Graphs remain separate.
   Units are Python module names (shop.api) or C++ repository-relative file paths
   (src/main.cpp). Multi-language runs require language:identity selectors, such
@@ -49,3 +49,9 @@ Process and pipe behavior:
   Output collection ends when the selected process exits. Unix descendants in
   its private process group are cleaned up; other platforms terminate the direct
   child. Closing a stdout pipe early preserves the command's normal status, including gate failures.
+
+Rust resolution:
+  Cargo manifests and written mod/use paths provide crate::module identities.
+  Path dependencies and workspace-inherited path dependencies can link locally.
+  No Cargo execution, cfg evaluation, registry lookup or macro expansion runs.
+  Conditional edges remain context-dependent; unlinked files remain visible.

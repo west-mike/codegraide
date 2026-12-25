@@ -34,3 +34,11 @@ Review policy (--policy):
   test paths are excluded unless --include-tests is set. Missing and unavailable
   documentation are distinct; unavailable evidence prevents a threshold pass.
   Unknown JSON fields are errors.
+
+Exception identity:
+  Copy symbol_id from review rankings. policy-v1 identities length-prefix the
+  analyzer language, repository-relative path, kind, qualified name and duplicate
+  occurrence. Byte offsets remain source evidence, so preceding edits do not
+  change a named callable's policy identity. Renames or duplicate reordering may
+  require a new approval. Legacy/unmatched IDs require human review and suppress
+  nothing. Exceptions only apply within the selected review scope.

@@ -1,145 +1,20 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::analysis::AnalyzerRun;
-use crate::analyzer::{FileAnalysisStatus, MeasurementConcept, SourceSpan, SymbolKind};
-use crate::documentation::DocumentationCoverage;
-use crate::inventory::detect_language;
+use crate::analysis_model::AnalyzerRun;
+use crate::analyzer::{FileAnalysisStatus, MeasurementConcept, SymbolKind};
+use crate::classification::detect_language;
+use crate::documentation_model::DocumentationCoverage;
 
-pub const REVIEW_POLICY_VERSION: &str = "0.2.0";
-pub const REVIEW_POLICY_DEFINITION_VERSION: &str = "review-policy-v2";
-
-#[derive(Debug, Clone, Default)]
-pub struct ReviewOptions {
-    pub policy_path: Option<PathBuf>,
-    pub complexity_review_at: Option<u64>,
-    pub complexity_block_at: Option<u64>,
-    pub no_complexity_block: bool,
-    pub documentation_review_below: Option<u8>,
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub enum RiskLevel {
-    Low,
-    Moderate,
-    High,
-    Critical,
-    Unknown,
-}
-
-impl RiskLevel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Moderate => "moderate",
-            Self::High => "high",
-            Self::Critical => "critical",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub enum RequiredAction {
-    None,
-    HumanReview,
-    Block,
-}
-
-impl RequiredAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::HumanReview => "human-review",
-            Self::Block => "block",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub enum ReviewStatus {
-    Pass,
-    HumanReviewRequired,
-    Blocked,
-}
-
-impl ReviewStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::HumanReviewRequired => "human-review-required",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-
-pub fn review_status_code(status: ReviewStatus) -> u8 {
-    match status {
-        ReviewStatus::Pass => 0,
-        ReviewStatus::HumanReviewRequired => 2,
-        ReviewStatus::Blocked => 3,
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RiskBands {
-    pub moderate_at: u64,
-    pub high_at: u64,
-    pub critical_at: u64,
-}
-
-impl Default for RiskBands {
-    fn default() -> Self {
-        Self {
-            moderate_at: 6,
-            high_at: 11,
-            critical_at: 21,
-        }
-    }
-}
-
-impl RiskBands {
-    fn for_score(self, score: u64) -> RiskLevel {
-        if score >= self.critical_at {
-            RiskLevel::Critical
-        } else if score >= self.high_at {
-            RiskLevel::High
-        } else if score >= self.moderate_at {
-            RiskLevel::Moderate
-        } else {
-            RiskLevel::Low
-        }
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReviewException {
-    pub symbol_id: String,
-    pub reason: String,
-    pub approved_max: Option<u64>,
-    pub unbounded: bool,
-}
-
-impl ReviewException {
-    fn acknowledges(&self, score: u64) -> bool {
-        self.unbounded || self.approved_max.is_some_and(|limit| score <= limit)
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReviewPolicy {
-    pub definition_version: &'static str,
-    pub sources: Vec<String>,
-    pub risk_bands: RiskBands,
-    pub complexity_review_at: u64,
-    pub complexity_block_at: Option<u64>,
-    pub documentation_review_below: Option<u8>,
-    pub exceptions: Vec<ReviewException>,
-}
+pub use crate::review_model::{
+    REVIEW_POLICY_DEFINITION_VERSION, REVIEW_POLICY_VERSION, RequiredAction, ReviewCoverage,
+    ReviewEvaluation, ReviewException, ReviewFinding, ReviewOptions, ReviewPolicy,
+    ReviewRankingEntry, ReviewStatus, RiskBands, RiskLevel, review_status_code,
+};
 
 impl ReviewPolicy {
     pub fn resolve(options: &ReviewOptions) -> Result<Self, ReviewPolicyError> {
@@ -282,6 +157,49 @@ impl ReviewPolicy {
         Ok(())
     }
 
+    fn complexity_decision(&self, policy_id: &str, score: u64) -> Option<ComplexityDecision> {
+        if score < self.complexity_review_at {
+            return None;
+        }
+        let exception = self.exception_for(policy_id);
+        let acknowledged = exception.is_some_and(|exception| exception.acknowledges(score));
+        let required_action = if acknowledged {
+            RequiredAction::None
+        } else if self
+            .complexity_block_at
+            .is_some_and(|threshold| score >= threshold)
+        {
+            RequiredAction::Block
+        } else {
+            RequiredAction::HumanReview
+        };
+        let message = match exception {
+            Some(exception) if acknowledged => format!(
+                "cyclomatic complexity {score} is acknowledged by policy: {}",
+                exception.reason
+            ),
+            Some(exception) => format!(
+                "cyclomatic complexity {score} exceeds the approved exception for {}",
+                exception.reason
+            ),
+            None => format!(
+                "cyclomatic complexity {score} meets or exceeds the review threshold {}",
+                self.complexity_review_at
+            ),
+        };
+        Some(ComplexityDecision {
+            required_action,
+            acknowledged,
+            message,
+            threshold: match required_action {
+                RequiredAction::Block => self
+                    .complexity_block_at
+                    .unwrap_or(self.complexity_review_at),
+                _ => self.complexity_review_at,
+            },
+        })
+    }
+
     fn exception_for(&self, symbol_id: &str) -> Option<&ReviewException> {
         self.exceptions
             .iter()
@@ -398,309 +316,11 @@ impl TryFrom<RawException> for ReviewException {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReviewCoverage {
-    pub selected_language_files: usize,
-    pub unsupported_selected_files: usize,
-    pub analyzed_files: usize,
-    pub successful_files: usize,
-    pub partial_files: usize,
-    pub failed_files: usize,
-    pub eligible_callables: usize,
-    pub measured_callables: usize,
-    pub unavailable_callables: usize,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReviewRankingEntry {
-    pub rank: usize,
-    pub path: PathBuf,
-    pub symbol_id: String,
-    pub qualified_name: String,
-    pub kind: SymbolKind,
-    pub language: String,
-    pub metric_id: String,
-    pub metric_definition_version: String,
-    pub span: SourceSpan,
-    pub score: u64,
-    pub risk: RiskLevel,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReviewFinding {
-    pub rule_id: String,
-    pub risk: RiskLevel,
-    pub required_action: RequiredAction,
-    pub path: Option<PathBuf>,
-    pub symbol_id: Option<String>,
-    pub qualified_name: Option<String>,
-    pub language: Option<String>,
-    pub metric_id: Option<String>,
-    pub metric_definition_version: Option<String>,
-    pub span: Option<SourceSpan>,
-    pub observed_value: Option<u64>,
-    pub threshold: Option<u64>,
-    pub unit: Option<&'static str>,
-    pub acknowledged: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ReviewEvaluation {
-    pub status: ReviewStatus,
-    pub policy: ReviewPolicy,
-    pub coverage: ReviewCoverage,
-    pub rankings: Vec<ReviewRankingEntry>,
-    pub findings: Vec<ReviewFinding>,
-}
-
-pub fn evaluate_review(
-    selected_files: &[PathBuf],
-    analyzers: &[AnalyzerRun],
+fn evaluate_documentation_policy(
     documentation: &DocumentationCoverage,
-    policy: ReviewPolicy,
-) -> ReviewEvaluation {
-    let analyzer_languages = analyzers
-        .iter()
-        .map(|run| run.descriptor.language.clone())
-        .collect::<BTreeSet<_>>();
-    let selected_language_files = selected_files
-        .iter()
-        .filter(|path| detect_language(path).is_some())
-        .count();
-    let unsupported_selected_files = selected_files
-        .iter()
-        .filter(|path| {
-            detect_language(path).is_some_and(|language| !analyzer_languages.contains(&language))
-        })
-        .count();
-
-    let mut coverage = ReviewCoverage {
-        selected_language_files,
-        unsupported_selected_files,
-        analyzed_files: 0,
-        successful_files: 0,
-        partial_files: 0,
-        failed_files: 0,
-        eligible_callables: 0,
-        measured_callables: 0,
-        unavailable_callables: 0,
-    };
-    let mut rankings = Vec::new();
-    let mut findings = Vec::new();
-
-    for run in analyzers {
-        let complexity_definition =
-            run.descriptor.measurements.iter().find(|measurement| {
-                measurement.concept == MeasurementConcept::CyclomaticComplexity
-            });
-        for file in &run.files {
-            coverage.analyzed_files += 1;
-            match file.status {
-                FileAnalysisStatus::Successful => coverage.successful_files += 1,
-                FileAnalysisStatus::Partial => coverage.partial_files += 1,
-                FileAnalysisStatus::Failed => coverage.failed_files += 1,
-            }
-            if file.status != FileAnalysisStatus::Successful {
-                findings.push(ReviewFinding {
-                    rule_id: "analysis-incomplete".to_owned(),
-                    risk: RiskLevel::Unknown,
-                    required_action: RequiredAction::HumanReview,
-                    path: Some(file.path.clone()),
-                    symbol_id: None,
-                    qualified_name: None,
-                    language: Some(run.descriptor.language.as_str().to_owned()),
-                    metric_id: complexity_definition.map(|metric| metric.id.clone()),
-                    metric_definition_version: complexity_definition
-                        .map(|metric| metric.definition_version.clone()),
-                    span: None,
-                    observed_value: None,
-                    threshold: None,
-                    unit: None,
-                    acknowledged: false,
-                    message: format!(
-                        "analysis is {} for {}; complexity evidence is incomplete",
-                        file.status.as_str(),
-                        file.path.display()
-                    ),
-                });
-            }
-            let Some(complexity_definition) = complexity_definition else {
-                continue;
-            };
-            for symbol in &file.facts.symbols {
-                if !matches!(
-                    symbol.kind,
-                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Lambda
-                ) {
-                    continue;
-                }
-                coverage.eligible_callables += 1;
-                let measurement = symbol.measurements.iter().find(|measurement| {
-                    measurement.id == complexity_definition.id
-                        && measurement.definition_version
-                            == complexity_definition.definition_version
-                });
-                let Some(measurement) = measurement else {
-                    coverage.unavailable_callables += 1;
-                    findings.push(ReviewFinding {
-                        rule_id: "complexity-unavailable".to_owned(),
-                        risk: RiskLevel::Unknown,
-                        required_action: RequiredAction::HumanReview,
-                        path: Some(file.path.clone()),
-                        symbol_id: Some(symbol.id.as_str().to_owned()),
-                        qualified_name: Some(symbol.qualified_name.clone()),
-                        language: Some(run.descriptor.language.as_str().to_owned()),
-                        metric_id: Some(complexity_definition.id.clone()),
-                        metric_definition_version: Some(
-                            complexity_definition.definition_version.clone(),
-                        ),
-                        span: Some(symbol.span),
-                        observed_value: None,
-                        threshold: None,
-                        unit: Some("score"),
-                        acknowledged: false,
-                        message: "cyclomatic complexity is unavailable for this callable"
-                            .to_owned(),
-                    });
-                    continue;
-                };
-                let Some(score) = measurement.value else {
-                    coverage.unavailable_callables += 1;
-                    findings.push(ReviewFinding {
-                        rule_id: "complexity-unavailable".to_owned(),
-                        risk: RiskLevel::Unknown,
-                        required_action: RequiredAction::HumanReview,
-                        path: Some(file.path.clone()),
-                        symbol_id: Some(symbol.id.as_str().to_owned()),
-                        qualified_name: Some(symbol.qualified_name.clone()),
-                        language: Some(run.descriptor.language.as_str().to_owned()),
-                        metric_id: Some(complexity_definition.id.clone()),
-                        metric_definition_version: Some(
-                            complexity_definition.definition_version.clone(),
-                        ),
-                        span: Some(symbol.span),
-                        observed_value: None,
-                        threshold: None,
-                        unit: Some("score"),
-                        acknowledged: false,
-                        message: "cyclomatic complexity is unavailable for this callable"
-                            .to_owned(),
-                    });
-                    continue;
-                };
-                coverage.measured_callables += 1;
-                rankings.push(ReviewRankingEntry {
-                    rank: 0,
-                    path: file.path.clone(),
-                    symbol_id: symbol.id.as_str().to_owned(),
-                    qualified_name: symbol.qualified_name.clone(),
-                    kind: symbol.kind,
-                    language: run.descriptor.language.as_str().to_owned(),
-                    metric_id: complexity_definition.id.clone(),
-                    metric_definition_version: complexity_definition.definition_version.clone(),
-                    span: symbol.span,
-                    score,
-                    risk: policy.risk_bands.for_score(score),
-                });
-                if score < policy.complexity_review_at {
-                    continue;
-                }
-                let exception = policy.exception_for(symbol.id.as_str());
-                let acknowledged = exception.is_some_and(|exception| exception.acknowledges(score));
-                let required_action = if acknowledged {
-                    RequiredAction::None
-                } else if policy
-                    .complexity_block_at
-                    .is_some_and(|threshold| score >= threshold)
-                {
-                    RequiredAction::Block
-                } else {
-                    RequiredAction::HumanReview
-                };
-                let message = match exception {
-                    Some(exception) if acknowledged => format!(
-                        "cyclomatic complexity {score} is acknowledged by policy: {}",
-                        exception.reason
-                    ),
-                    Some(exception) => format!(
-                        "cyclomatic complexity {score} exceeds the approved exception for {}",
-                        exception.reason
-                    ),
-                    None => format!(
-                        "cyclomatic complexity {score} meets or exceeds the review threshold {}",
-                        policy.complexity_review_at
-                    ),
-                };
-                findings.push(ReviewFinding {
-                    rule_id: "cyclomatic-complexity-threshold".to_owned(),
-                    risk: policy.risk_bands.for_score(score),
-                    required_action,
-                    path: Some(file.path.clone()),
-                    symbol_id: Some(symbol.id.as_str().to_owned()),
-                    qualified_name: Some(symbol.qualified_name.clone()),
-                    language: Some(run.descriptor.language.as_str().to_owned()),
-                    metric_id: Some(complexity_definition.id.clone()),
-                    metric_definition_version: Some(
-                        complexity_definition.definition_version.clone(),
-                    ),
-                    span: Some(symbol.span),
-                    observed_value: Some(score),
-                    threshold: Some(match required_action {
-                        RequiredAction::Block => policy
-                            .complexity_block_at
-                            .unwrap_or(policy.complexity_review_at),
-                        _ => policy.complexity_review_at,
-                    }),
-                    unit: Some("score"),
-                    acknowledged,
-                    message,
-                });
-            }
-        }
-    }
-
-    if selected_language_files == 0 {
-        findings.push(ReviewFinding {
-            rule_id: "analysis-incomplete".to_owned(),
-            risk: RiskLevel::Unknown,
-            required_action: RequiredAction::HumanReview,
-            path: None,
-            symbol_id: None,
-            qualified_name: None,
-            language: None,
-            metric_id: None,
-            metric_definition_version: None,
-            span: None,
-            observed_value: None,
-            threshold: None,
-            unit: None,
-            acknowledged: false,
-            message: "no recognized source files were selected for review".to_owned(),
-        });
-    } else if unsupported_selected_files > 0 {
-        findings.push(ReviewFinding {
-            rule_id: "analysis-incomplete".to_owned(),
-            risk: RiskLevel::Unknown,
-            required_action: RequiredAction::HumanReview,
-            path: None,
-            symbol_id: None,
-            qualified_name: None,
-            language: None,
-            metric_id: None,
-            metric_definition_version: None,
-            span: None,
-            observed_value: None,
-            threshold: None,
-            unit: None,
-            acknowledged: false,
-            message: format!(
-                "{} selected source file(s) have no registered analyzer",
-                unsupported_selected_files
-            ),
-        });
-    }
-
+    policy: &ReviewPolicy,
+    findings: &mut Vec<ReviewFinding>,
+) {
     let documentation_metric = documentation
         .definition
         .map_or("documentation-coverage", |definition| definition.metric_id);
@@ -771,6 +391,257 @@ pub fn evaluate_review(
             }),
         }
     }
+}
+
+/// A policy decision contains no file, symbol, parser, or language evidence.
+struct ComplexityDecision {
+    required_action: RequiredAction,
+    acknowledged: bool,
+    message: String,
+    threshold: u64,
+}
+
+pub fn evaluate_review(
+    selected_files: &[PathBuf],
+    analyzers: &[AnalyzerRun],
+    documentation: &DocumentationCoverage,
+    policy: ReviewPolicy,
+) -> ReviewEvaluation {
+    let analyzed_paths = analyzers
+        .iter()
+        .flat_map(|run| &run.files)
+        .map(|file| &file.path)
+        .collect::<BTreeSet<_>>();
+    let selected_language_files = selected_files
+        .iter()
+        .filter(|path| analyzed_paths.contains(path) || detect_language(path).is_some())
+        .count();
+    let unsupported_selected_files = selected_files
+        .iter()
+        .filter(|path| !analyzed_paths.contains(path) && detect_language(path).is_some())
+        .count();
+
+    let mut coverage = ReviewCoverage {
+        selected_language_files,
+        unsupported_selected_files,
+        analyzed_files: 0,
+        successful_files: 0,
+        partial_files: 0,
+        failed_files: 0,
+        eligible_callables: 0,
+        measured_callables: 0,
+        unavailable_callables: 0,
+    };
+    let mut policy_ids = BTreeSet::new();
+    let mut rankings = Vec::new();
+    let mut findings = Vec::new();
+
+    for run in analyzers {
+        let complexity_definition =
+            run.descriptor.measurements.iter().find(|measurement| {
+                measurement.concept == MeasurementConcept::CyclomaticComplexity
+            });
+        for file in &run.files {
+            coverage.analyzed_files += 1;
+            match file.status {
+                FileAnalysisStatus::Successful => coverage.successful_files += 1,
+                FileAnalysisStatus::Partial => coverage.partial_files += 1,
+                FileAnalysisStatus::Failed => coverage.failed_files += 1,
+            }
+            if file.status != FileAnalysisStatus::Successful || complexity_definition.is_none() {
+                findings.push(ReviewFinding {
+                    rule_id: "analysis-incomplete".to_owned(),
+                    risk: RiskLevel::Unknown,
+                    required_action: RequiredAction::HumanReview,
+                    path: Some(file.path.clone()),
+                    symbol_id: None,
+                    qualified_name: None,
+                    language: Some(run.descriptor.language.as_str().to_owned()),
+                    metric_id: complexity_definition.map(|metric| metric.id.clone()),
+                    metric_definition_version: complexity_definition
+                        .map(|metric| metric.definition_version.clone()),
+                    span: None,
+                    observed_value: None,
+                    threshold: None,
+                    unit: None,
+                    acknowledged: false,
+                    message: format!(
+                        "analysis is {} for {}; complexity evidence is incomplete",
+                        file.status.as_str(),
+                        file.path.display()
+                    ),
+                });
+            }
+            let Some(complexity_definition) = complexity_definition else {
+                let count = file
+                    .facts
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.kind.is_callable())
+                    .count();
+                coverage.eligible_callables += count;
+                coverage.unavailable_callables += count;
+                continue;
+            };
+            let mut occurrences = BTreeMap::new();
+            for symbol in &file.facts.symbols {
+                if !matches!(
+                    symbol.kind,
+                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Lambda
+                ) {
+                    continue;
+                }
+                let occurrence = occurrences
+                    .entry((symbol.kind, &symbol.qualified_name))
+                    .or_insert(0usize);
+                *occurrence += 1;
+                // Length-prefixed components avoid delimiter collisions. Locations are
+                // evidence, not identity: edits above a named function retain approval.
+                let parts = [
+                    run.descriptor.language.as_str().to_owned(),
+                    crate::paths::json_path(&file.path),
+                    symbol.kind.as_str().to_owned(),
+                    symbol.qualified_name.clone(),
+                    occurrence.to_string(),
+                ];
+                let policy_id = format!(
+                    "policy-v1:{}",
+                    parts
+                        .iter()
+                        .map(|part| format!("{}:{part}", part.len()))
+                        .collect::<String>()
+                );
+                policy_ids.insert(policy_id.clone());
+                coverage.eligible_callables += 1;
+                let score = symbol
+                    .measurements
+                    .iter()
+                    .find(|measurement| {
+                        measurement.id == complexity_definition.id
+                            && measurement.definition_version
+                                == complexity_definition.definition_version
+                    })
+                    .and_then(|measurement| measurement.value);
+                let Some(score) = score else {
+                    coverage.unavailable_callables += 1;
+                    findings.push(ReviewFinding {
+                        rule_id: "complexity-unavailable".to_owned(),
+                        risk: RiskLevel::Unknown,
+                        required_action: RequiredAction::HumanReview,
+                        path: Some(file.path.clone()),
+                        symbol_id: Some(policy_id.clone()),
+                        qualified_name: Some(symbol.qualified_name.clone()),
+                        language: Some(run.descriptor.language.as_str().to_owned()),
+                        metric_id: Some(complexity_definition.id.clone()),
+                        metric_definition_version: Some(
+                            complexity_definition.definition_version.clone(),
+                        ),
+                        span: Some(symbol.span),
+                        observed_value: None,
+                        threshold: None,
+                        unit: Some("score"),
+                        acknowledged: false,
+                        message: "cyclomatic complexity is unavailable for this callable"
+                            .to_owned(),
+                    });
+                    continue;
+                };
+                coverage.measured_callables += 1;
+                rankings.push(ReviewRankingEntry {
+                    rank: 0,
+                    path: file.path.clone(),
+                    symbol_id: policy_id.clone(),
+                    qualified_name: symbol.qualified_name.clone(),
+                    kind: symbol.kind,
+                    language: run.descriptor.language.as_str().to_owned(),
+                    metric_id: complexity_definition.id.clone(),
+                    metric_definition_version: complexity_definition.definition_version.clone(),
+                    span: symbol.span,
+                    score,
+                    risk: policy.risk_bands.for_score(score),
+                });
+                let Some(decision) = policy.complexity_decision(&policy_id, score) else {
+                    continue;
+                };
+                findings.push(ReviewFinding {
+                    rule_id: "cyclomatic-complexity-threshold".to_owned(),
+                    risk: policy.risk_bands.for_score(score),
+                    required_action: decision.required_action,
+                    path: Some(file.path.clone()),
+                    symbol_id: Some(policy_id.clone()),
+                    qualified_name: Some(symbol.qualified_name.clone()),
+                    language: Some(run.descriptor.language.as_str().to_owned()),
+                    metric_id: Some(complexity_definition.id.clone()),
+                    metric_definition_version: Some(
+                        complexity_definition.definition_version.clone(),
+                    ),
+                    span: Some(symbol.span),
+                    observed_value: Some(score),
+                    threshold: Some(decision.threshold),
+                    unit: Some("score"),
+                    acknowledged: decision.acknowledged,
+                    message: decision.message,
+                });
+            }
+        }
+    }
+
+    for exception in &policy.exceptions {
+        if !policy_ids.contains(&exception.symbol_id) {
+            findings.push(ReviewFinding {
+                rule_id: "unmatched-review-exception".into(), risk: RiskLevel::Unknown,
+                required_action: RequiredAction::HumanReview, path: None,
+                symbol_id: Some(exception.symbol_id.clone()), qualified_name: None,
+                language: None, metric_id: None, metric_definition_version: None,
+                span: None, observed_value: None, threshold: None, unit: None,
+                acknowledged: false,
+                message: "Exception does not match a selected repository-qualified policy identity; migrate legacy IDs using review rankings".into(),
+            });
+        }
+    }
+
+    if selected_language_files == 0 {
+        findings.push(ReviewFinding {
+            rule_id: "analysis-incomplete".to_owned(),
+            risk: RiskLevel::Unknown,
+            required_action: RequiredAction::HumanReview,
+            path: None,
+            symbol_id: None,
+            qualified_name: None,
+            language: None,
+            metric_id: None,
+            metric_definition_version: None,
+            span: None,
+            observed_value: None,
+            threshold: None,
+            unit: None,
+            acknowledged: false,
+            message: "no recognized source files were selected for review".to_owned(),
+        });
+    } else if unsupported_selected_files > 0 {
+        findings.push(ReviewFinding {
+            rule_id: "analysis-incomplete".to_owned(),
+            risk: RiskLevel::Unknown,
+            required_action: RequiredAction::HumanReview,
+            path: None,
+            symbol_id: None,
+            qualified_name: None,
+            language: None,
+            metric_id: None,
+            metric_definition_version: None,
+            span: None,
+            observed_value: None,
+            threshold: None,
+            unit: None,
+            acknowledged: false,
+            message: format!(
+                "{} selected source file(s) have no registered analyzer",
+                unsupported_selected_files
+            ),
+        });
+    }
+
+    evaluate_documentation_policy(documentation, &policy, &mut findings);
 
     rankings.sort_by(|left, right| {
         right
@@ -812,5 +683,76 @@ pub fn evaluate_review(
         coverage,
         rankings,
         findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complexity_decisions_preserve_threshold_and_exception_boundaries() {
+        let mut policy = ReviewPolicy::resolve(&ReviewOptions {
+            complexity_review_at: Some(11),
+            complexity_block_at: Some(21),
+            ..ReviewOptions::default()
+        })
+        .unwrap();
+        policy.exceptions = vec![
+            ReviewException {
+                symbol_id: "bounded".into(),
+                reason: "approved".into(),
+                approved_max: Some(21),
+                unbounded: false,
+            },
+            ReviewException {
+                symbol_id: "unbounded".into(),
+                reason: "approved".into(),
+                approved_max: None,
+                unbounded: true,
+            },
+        ];
+        for (id, score, expected) in [
+            ("ordinary", 10, None),
+            (
+                "ordinary",
+                11,
+                Some((RequiredAction::HumanReview, false, 11)),
+            ),
+            (
+                "ordinary",
+                20,
+                Some((RequiredAction::HumanReview, false, 11)),
+            ),
+            ("ordinary", 21, Some((RequiredAction::Block, false, 21))),
+            ("bounded", 10, None),
+            ("bounded", 21, Some((RequiredAction::None, true, 11))),
+            ("bounded", 22, Some((RequiredAction::Block, false, 21))),
+            (
+                "unbounded",
+                u64::MAX,
+                Some((RequiredAction::None, true, 11)),
+            ),
+        ] {
+            let actual = policy.complexity_decision(id, score);
+            assert_eq!(
+                actual.map(|decision| (
+                    decision.required_action,
+                    decision.acknowledged,
+                    decision.threshold
+                )),
+                expected,
+                "{id} at {score}"
+            );
+        }
+        policy.complexity_block_at = None;
+        let decision = policy.complexity_decision("bounded", 22).unwrap();
+        assert_eq!(decision.required_action, RequiredAction::HumanReview);
+        assert_eq!(decision.threshold, 11);
+        assert!(!decision.acknowledged);
+        assert_eq!(
+            decision.message,
+            "cyclomatic complexity 22 exceeds the approved exception for approved"
+        );
     }
 }

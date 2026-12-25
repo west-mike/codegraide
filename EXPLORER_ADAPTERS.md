@@ -65,8 +65,8 @@ let html = render_dependency_html_with_presentation(&view, query, &presentation)
 kinds use units/groups. Public labels can be customized for the language.
 The original renderer entry points remain available with built-in defaults.
 The language's hierarchy rules must also be represented by the existing
-normalized hierarchy builder. Current Python module/package segmentation is
-in `html_hierarchy`; other languages currently use repository path segments.
+normalized hierarchy builder. Language adapters supply normalized parent hierarchy metadata; the shared
+renderer consumes it without interpreting language-specific names.
 Do not map a new language's import hierarchy to Python without evidence.
 
 ## Call presentation
@@ -75,14 +75,25 @@ Implement the analyzer and project-call-resolution contracts. The renderer
 includes each local symbol's language ID. The shared browser view uses actual
 module, architecture and call-flow data to expose optional perspectives.
 
-`explorer_languages.js` is the small, statically shipped presentation adapter
-map. To add syntax coloring, supply keyword/type sets, comment conventions,
-optional block comments/preprocessor/triple strings, and the scope separator.
-Extend its functions with a language-owned rule if the language needs more
-than these proven conventions; do not add language branches to the view.
-Ownership, direct-child display and support/noise heuristics live here too.
+`crates/core/src/explorer_languages.js` is a language-neutral registry and
+highlighter. It installs no built-in languages. The CLI explicitly supplies
+`crates/cli/src/explorer_adapters.js` through `render_call_html_with_adapters`.
+The older call renderer entry points retain their signatures and render source
+as escaped plain text; library callers wanting coloring or language ownership
+must opt into an adapter. This is an intentional presentation-default change.
+Dependency pages do not need or embed the bundled language adapters.
 
-Python and C++ have adapters and fixtures. An unknown language gets escaped
+An adapter supplies keyword/type sets and optional comment, block-comment,
+preprocessor or triple-string conventions. Independent `owner`, `directChild`,
+`support`, `readable` and `scan` callbacks supply additional display policy.
+`scan(line, offset, state)` returns null or an advancing `{end, kind}` token;
+null kind preserves escaped plain text. Rust raw strings, lifetimes and nested
+comments belong to the bundled adapter. All token text is escaped by core.
+Adapter scripts are trusted application code, never repository-derived text.
+They execute after the registry and before the viewer, with graph data inserted
+last. Register additional languages without changing the shared view or engine.
+
+Python, Rust and C++ have adapters and fixtures. An unknown language gets escaped
 plain-text source and unspecified scope, without guessed C++ highlighting or
 containment. Source coloring is lightweight presentation, not semantic parsing.
 Unknown-language plain text does not add token-level call marks. Exact source

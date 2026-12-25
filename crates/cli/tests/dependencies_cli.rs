@@ -545,13 +545,13 @@ fn mixed_repository_reports_independent_languages_and_qualified_focus() {
         .iter()
         .map(|entry| entry["language"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(languages, ["cpp", "python"]);
+    assert_eq!(languages, ["cpp", "python", "rust"]);
     assert!(
         report["unavailable_languages"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["language"] == "rust")
+            .all(|entry| entry["language"] != "rust")
     );
 
     let ambiguous = run(&[
@@ -647,6 +647,19 @@ fn cpp_compilation_database_preserves_context_dependent_targets_without_executio
     let graph = language_graph(&report, "cpp");
     assert_eq!(graph["coverage"]["exact_references"], 1);
     assert_eq!(graph["coverage"]["context_dependent_references"], 1);
+    let candidates = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["kind"] == "context-dependent")
+        .flat_map(|node| node["candidates"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    assert!(!candidates.is_empty());
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate["kind"] == "local-file")
+    );
     assert!(
         graph["relations"]
             .as_array()

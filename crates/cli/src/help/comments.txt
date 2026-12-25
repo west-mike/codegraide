@@ -11,7 +11,7 @@ Selection and output:
   are excluded; overload declarations and implementation count as one function.
   Coverage = documented / (documented + missing); unavailable is reported separately.
   --include-tests includes test/ and tests/ directories, test_*.py, *_test.py and
-  conftest.py in coverage. Other languages do not yet have documentation coverage.
+  conftest.py in coverage. Rust named items support doc comments and literal doc attributes; tests/ and benches/ files are excluded by default.
   --top is a positive terminal detail limit (default 20); JSON stays complete.
   --gate requires a documentation threshold from the CLI or policy. It exits 0
   for pass or 2 for review required; complexity policy does not control this gate.

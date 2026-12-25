@@ -12,8 +12,8 @@ use crate::calls::{CallGraphView, CallNode, CallRelation, ProjectLanguageModule,
 use crate::dependencies::DependencyTarget;
 use crate::dependency_cycles::explain_dependency_cycle;
 use crate::dependency_hierarchy::{DependencyHierarchyMember, build_dependency_hierarchy};
-use crate::dependency_output::{DependencyGraphView, DependencyGraphViewNode};
 use crate::dependency_query::{DependencyGraphQuery, DependencyGraphQueryResult};
+use crate::dependency_view::{DependencyGraphView, DependencyGraphViewNode};
 use crate::graph::{DependencyNode, DependencyRelation};
 
 use crate::explorer_shell::{self, ExplorerView};
@@ -42,6 +42,7 @@ struct CallExplorerNode {
     declarations: Vec<String>,
     definition: Option<String>,
     module: Option<String>,
+    module_evidence_available: bool,
     module_imports: Vec<String>,
     module_exports: Vec<String>,
     architecture_groups: Vec<String>,
@@ -101,6 +102,10 @@ pub struct DependencyExplorerPresentation {
     pub units_label: String,
     pub group_label: String,
     pub root_label: String,
+    pub provenance: BTreeMap<String, String>,
+    /// Render-only labels keyed by view node ID; not duplicated in the wire payload.
+    #[serde(skip)]
+    pub node_labels: BTreeMap<String, String>,
 }
 
 impl DependencyExplorerPresentation {
@@ -129,12 +134,15 @@ impl DependencyExplorerPresentation {
             units_label: units.to_owned(),
             group_label: group.to_owned(),
             root_label: root.to_owned(),
+            provenance: BTreeMap::new(),
+            node_labels: BTreeMap::new(),
         }
     }
 }
 
 #[derive(Debug, Serialize)]
 struct HtmlGraph {
+    provenance: serde_json::Value,
     presentation: DependencyExplorerPresentation,
     filtered_report: bool,
     graph_kind: &'static str,
@@ -148,6 +156,7 @@ struct HtmlGraph {
 #[derive(Debug, Serialize)]
 struct HtmlNode {
     id: String,
+    identity_context: Option<String>,
     name: String,
     short_name: String,
     kind: &'static str,
@@ -278,11 +287,7 @@ pub fn render_dependency_html_with_query(
             _ => None,
         })
         .unwrap_or("");
-    let unit_kind = match language {
-        "cpp" => "file",
-        "python" => "module",
-        _ => "unit",
-    };
+    let unit_kind = "module";
     render_dependency_html_with_presentation(
         view,
         query,
@@ -297,12 +302,25 @@ pub fn render_dependency_html_with_presentation(
     query: Option<&DependencyGraphQueryResult>,
     presentation: &DependencyExplorerPresentation,
 ) -> Result<String, serde_json::Error> {
+    let local_kind = if presentation.local_kind == "local-file" {
+        "local-file"
+    } else {
+        "local-module"
+    };
     let ids = view
         .nodes
         .iter()
         .map(|node| (node.node.clone(), node.id.clone()))
         .collect::<BTreeMap<_, _>>();
     let graph = HtmlGraph {
+        provenance: serde_json::json!({
+            "graph_definition": crate::dependencies::DEPENDENCY_GRAPH_DEFINITION_VERSION,
+            "language": presentation.language,
+            "unit_kind": presentation.local_kind,
+            "adapter": presentation.provenance,
+            "filter": { "focus": view.filter.focus_modules, "direction": view.filter.direction.as_str(), "depth": view.filter.depth, "exact_only": view.filter.exact_only, "local_only": view.filter.local_only, "cycles_only": view.filter.cycles_only, "query": query.map(|q| format!("{q:?}")) },
+            "commit": null,
+        }),
         presentation: presentation.clone(),
         filtered_report: !view.filter.focus_modules.is_empty()
             || view.filter.exact_only
@@ -314,15 +332,11 @@ pub fn render_dependency_html_with_presentation(
             .nodes
             .iter()
             .map(|node| {
-                let mut rendered = html_node(node);
-                if matches!(node.node, DependencyNode::LocalModule(_)) {
-                    rendered.kind = if presentation.local_kind == "local-file" {
-                        "local-file"
-                    } else {
-                        "local-module"
-                    };
-                }
-                rendered
+                html_node(
+                    node,
+                    local_kind,
+                    presentation.node_labels.get(&node.id).map(String::as_str),
+                )
             })
             .collect(),
         relations: view
@@ -380,7 +394,7 @@ pub fn render_dependency_html_with_presentation(
 
 /// Render a call graph through the same offline explorer infrastructure.
 pub fn render_call_html(view: &CallGraphView) -> Result<String, serde_json::Error> {
-    render_call_html_graph(view, &BTreeMap::new(), 3)
+    render_call_html_graph(view, &BTreeMap::new(), 3, "")
 }
 
 /// Render a call graph with repository source embedded for sidebar inspection.
@@ -393,7 +407,27 @@ pub fn render_call_html_with_source(
     max_expansion_depth: u8,
 ) -> Result<String, CallHtmlSourceError> {
     let sources = load_call_sources(view, project_root)?;
-    render_call_html_graph(view, &sources, max_expansion_depth)
+    render_call_html_graph(view, &sources, max_expansion_depth, "")
+        .map_err(CallHtmlSourceError::Serialize)
+}
+
+/// Render with explicitly composed, trusted JavaScript presentation adapters.
+///
+/// The script runs after the shared adapter registry and before the call viewer.
+/// Supply bundled application code only, never repository text or user input.
+/// Without adapters, source is escaped plain text and language ownership is unknown.
+/// `project_root` opts into source embedding; graph and JSON semantics are unchanged.
+pub fn render_call_html_with_adapters(
+    view: &CallGraphView,
+    project_root: Option<&Path>,
+    max_expansion_depth: u8,
+    trusted_adapters: &'static str,
+) -> Result<String, CallHtmlSourceError> {
+    let sources = match project_root {
+        Some(root) => load_call_sources(view, root)?,
+        None => BTreeMap::new(),
+    };
+    render_call_html_graph(view, &sources, max_expansion_depth, trusted_adapters)
         .map_err(CallHtmlSourceError::Serialize)
 }
 
@@ -401,6 +435,7 @@ fn render_call_html_graph(
     view: &CallGraphView,
     sources: &BTreeMap<String, HtmlSource>,
     max_expansion_depth: u8,
+    trusted_adapters: &str,
 ) -> Result<String, serde_json::Error> {
     let ids = view
         .nodes
@@ -461,7 +496,11 @@ fn render_call_html_graph(
         .replace('&', "\\u0026")
         .replace('<', "\\u003c")
         .replace('>', "\\u003e");
-    Ok(explorer_shell::render(ExplorerView::Calls, &data))
+    Ok(explorer_shell::render_with_adapters(
+        ExplorerView::Calls,
+        &data,
+        trusted_adapters,
+    ))
 }
 
 fn call_explorer_node(
@@ -500,7 +539,7 @@ fn call_explorer_node(
             (
                 symbol.id.base_selector(),
                 symbol.id.kind.as_str().to_owned(),
-                Some(crate::report::json_path(&symbol.path)),
+                Some(crate::paths::json_path(&symbol.path)),
                 symbol
                     .signature
                     .as_ref()
@@ -662,6 +701,11 @@ fn call_explorer_node(
         link_status,
         declarations,
         definition,
+        module_evidence_available: module.as_ref().is_some_and(|name| {
+            language_modules
+                .iter()
+                .any(|item| item.module.name == *name)
+        }),
         module,
         module_imports,
         module_exports,
@@ -777,7 +821,7 @@ fn symbol_occurrences(
 fn location_label(location: &crate::ProjectSymbolLocation) -> String {
     format!(
         "{}:{}:{}",
-        crate::report::json_path(&location.path),
+        crate::paths::json_path(&location.path),
         location.span.start.line,
         location.span.start.column
     )
@@ -791,7 +835,7 @@ fn call_explorer_candidate(symbol: &ProjectSymbol) -> CallExplorerCandidate {
             .signature
             .as_ref()
             .map(|signature| signature.normalized_key.clone()),
-        path: Some(crate::report::json_path(&symbol.path)),
+        path: Some(crate::paths::json_path(&symbol.path)),
     }
 }
 
@@ -807,7 +851,7 @@ fn call_explorer_relation(
             .signature
             .as_ref()
             .map(|signature| signature.normalized_key.clone()),
-        path: Some(crate::report::json_path(&symbol.path)),
+        path: Some(crate::paths::json_path(&symbol.path)),
     };
     CallExplorerRelation {
         source: ids[&relation.source].clone(),
@@ -823,7 +867,7 @@ fn call_explorer_relation(
             .evidence
             .iter()
             .map(|evidence| CallExplorerEvidence {
-                path: crate::report::json_path(&evidence.source_path),
+                path: crate::paths::json_path(&evidence.source_path),
                 line: evidence.reference.span.start.line,
                 column: evidence.reference.span.start.column,
                 expression: evidence.reference.expression.clone(),
@@ -941,27 +985,15 @@ fn html_hierarchy(view: &DependencyGraphView) -> Vec<HtmlHierarchyGroup> {
         .iter()
         .filter_map(|node| match &node.node {
             DependencyNode::LocalModule(module) => {
-                let mut segments = if module.id.language().as_str() == "python" {
-                    module
-                        .id
-                        .qualified_name()
-                        .split('.')
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                } else {
+                let segments = module.parent_hierarchy.clone().unwrap_or_else(|| {
                     module
                         .path
                         .parent()
                         .into_iter()
                         .flat_map(|path| path.components())
                         .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                };
-                if module.id.language().as_str() == "python"
-                    && module.path.file_name().and_then(|name| name.to_str()) != Some("__init__.py")
-                {
-                    segments.pop();
-                }
+                        .collect()
+                });
                 Some(DependencyHierarchyMember {
                     node_id: node.id.clone(),
                     group_segments: segments,
@@ -983,17 +1015,17 @@ fn html_hierarchy(view: &DependencyGraphView) -> Vec<HtmlHierarchyGroup> {
         .collect()
 }
 
-fn html_node(node: &DependencyGraphViewNode) -> HtmlNode {
+fn html_node(
+    node: &DependencyGraphViewNode,
+    local_kind: &'static str,
+    label: Option<&str>,
+) -> HtmlNode {
     let (name, kind, subtitle, path, version, unresolved_reason, candidates) = match &node.node {
         DependencyNode::LocalModule(module) => {
-            let path = crate::report::json_path(&module.path);
+            let path = crate::paths::json_path(&module.path);
             (
                 module.id.qualified_name().to_owned(),
-                if module.id.language().as_str() == "cpp" {
-                    "local-file"
-                } else {
-                    "local-module"
-                },
+                local_kind,
                 path.clone(),
                 Some(path),
                 None,
@@ -1004,7 +1036,7 @@ fn html_node(node: &DependencyGraphViewNode) -> HtmlNode {
         DependencyNode::StandardLibrary(module) => (
             module.qualified_name().to_owned(),
             "standard-library",
-            "Python standard library".to_owned(),
+            format!("{} standard library", module.language().as_str()),
             None,
             None,
             None,
@@ -1055,7 +1087,10 @@ fn html_node(node: &DependencyGraphViewNode) -> HtmlNode {
             None,
             None,
             None,
-            candidates.iter().map(html_candidate).collect(),
+            candidates
+                .iter()
+                .map(|candidate| html_candidate(candidate, local_kind))
+                .collect(),
         ),
         DependencyNode::Unresolved {
             requested, reason, ..
@@ -1080,19 +1115,39 @@ fn html_node(node: &DependencyGraphViewNode) -> HtmlNode {
             None,
             None,
             unresolved_reasons.first().map(|reason| reason.as_str()),
-            candidates.iter().map(html_candidate).collect(),
+            candidates
+                .iter()
+                .map(|candidate| html_candidate(candidate, local_kind))
+                .collect(),
         ),
     };
-    let short_name = if kind == "local-file" {
-        path.as_deref()
-            .and_then(|path| Path::new(path).file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| short_name(&name))
-    } else {
-        short_name(&name)
-    };
+    let short_name = label.map(str::to_owned).unwrap_or_else(|| {
+        if kind == "local-file" {
+            path.as_deref()
+                .and_then(|path| Path::new(path).file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone())
+        } else {
+            name.clone()
+        }
+    });
     HtmlNode {
         id: node.id.clone(),
+        identity_context: match &node.node {
+            DependencyNode::Ambiguous { source_module, .. }
+            | DependencyNode::Unresolved { source_module, .. }
+            | DependencyNode::ContextDependent { source_module, .. } => Some(format!(
+                "{}:{}",
+                source_module.language().as_str(),
+                source_module.qualified_name()
+            )),
+            DependencyNode::InstalledDistribution {
+                language,
+                distribution_name,
+                ..
+            } => Some(format!("{}:{distribution_name}", language.as_str())),
+            _ => None,
+        },
         short_name,
         name,
         kind,
@@ -1109,21 +1164,17 @@ fn html_node(node: &DependencyGraphViewNode) -> HtmlNode {
     }
 }
 
-fn html_candidate(candidate: &DependencyTarget) -> HtmlCandidate {
+fn html_candidate(candidate: &DependencyTarget, local_kind: &'static str) -> HtmlCandidate {
     match candidate {
         DependencyTarget::LocalModule(module) => HtmlCandidate {
-            kind: if module.id.language().as_str() == "cpp" {
-                "local-file"
-            } else {
-                candidate.kind().as_str()
-            },
+            kind: local_kind,
             name: module.id.qualified_name().to_owned(),
-            detail: Some(crate::report::json_path(&module.path)),
+            detail: Some(crate::paths::json_path(&module.path)),
         },
         DependencyTarget::StandardLibrary(module) => HtmlCandidate {
             kind: candidate.kind().as_str(),
             name: module.qualified_name().to_owned(),
-            detail: Some("Python standard library".to_owned()),
+            detail: Some("Standard library".to_owned()),
         },
         DependencyTarget::InstalledDistribution {
             distribution_display_name,
@@ -1162,7 +1213,7 @@ fn html_relation(
             .iter()
             .map(|evidence| match &evidence.reference {
                 crate::DependencyReference::Import(reference) => HtmlEvidence {
-                    source_path: crate::report::json_path(&evidence.source_path),
+                    source_path: crate::paths::json_path(&evidence.source_path),
                     import_name: reference
                         .module
                         .as_deref()
@@ -1177,7 +1228,7 @@ fn html_relation(
                     conditional: reference.context.conditional,
                 },
                 crate::DependencyReference::Include(reference) => HtmlEvidence {
-                    source_path: crate::report::json_path(&evidence.source_path),
+                    source_path: crate::paths::json_path(&evidence.source_path),
                     import_name: reference.target.clone(),
                     line: reference.span.start.line,
                     column: reference.span.start.column,
@@ -1191,10 +1242,6 @@ fn html_relation(
     }
 }
 
-fn short_name(name: &str) -> String {
-    name.rsplit('.').next().unwrap_or(name).to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,6 +1249,41 @@ mod tests {
         DependencyGraphFilter, LanguageId, LocalModule, ModuleId, analyze_dependency_graph,
         filter_dependency_graph,
     };
+
+    #[test]
+    fn supplied_hierarchy_groups_arbitrary_module_identities() {
+        let modules = ["root", "opaque/item", "target@odd:name"].map(|name| {
+            LocalModule::new(ModuleId::new(LanguageId::new("custom"), name), "src/lib.rs")
+                .with_parent_hierarchy(vec!["demo".into()])
+        });
+        let analysis = analyze_dependency_graph(&modules, &[]).unwrap();
+        let view = filter_dependency_graph(&analysis, &DependencyGraphFilter::default()).unwrap();
+        let groups = html_hierarchy(&view);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "demo");
+        assert_eq!(groups[0].members.len(), 3);
+    }
+
+    #[test]
+    fn unspecified_hierarchy_uses_directories_but_explicit_root_stays_empty() {
+        let modules = [
+            LocalModule::new(
+                ModuleId::new(LanguageId::new("custom"), "a.b::c"),
+                "folder/item.ext",
+            ),
+            LocalModule::new(
+                ModuleId::new(LanguageId::new("custom"), "root"),
+                "ignored/item.ext",
+            )
+            .with_parent_hierarchy(vec![]),
+        ];
+        let analysis = analyze_dependency_graph(&modules, &[]).unwrap();
+        let view = filter_dependency_graph(&analysis, &DependencyGraphFilter::default()).unwrap();
+        let groups = html_hierarchy(&view);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "folder");
+        assert_eq!(groups[0].members.len(), 1);
+    }
 
     fn local(name: &str) -> LocalModule {
         LocalModule::new(
@@ -1212,12 +1294,18 @@ mod tests {
 
     #[test]
     fn html_is_standalone_and_uses_short_visual_labels() {
-        let module = local("shop.deeply_nested.service");
+        let module = local("shop.deeply_nested.service")
+            .with_parent_hierarchy(vec!["shop".into(), "deeply_nested".into()]);
         let analysis = analyze_dependency_graph(&[module], &[]).expect("graph");
         let view = filter_dependency_graph(&analysis, &DependencyGraphFilter::default())
             .expect("filtered graph");
 
-        let html = render_dependency_html(&view).expect("HTML");
+        let mut presentation = DependencyExplorerPresentation::new("python", "module");
+        presentation
+            .node_labels
+            .insert(view.nodes[0].id.clone(), "service".into());
+        let html =
+            render_dependency_html_with_presentation(&view, None, &presentation).expect("HTML");
 
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("Dependency Explorer"));
@@ -1228,6 +1316,19 @@ mod tests {
         assert!(!html.contains("https://"));
         assert!(!html.contains("fan_in"));
         assert!(!html.contains("fan_out"));
+    }
+
+    #[test]
+    fn opaque_module_names_are_preserved_without_supplied_labels() {
+        let module = LocalModule::new(
+            ModuleId::new(LanguageId::new("custom"), "opaque.part::name@target"),
+            "source.data",
+        );
+        let analysis = analyze_dependency_graph(&[module], &[]).unwrap();
+        let view = filter_dependency_graph(&analysis, &DependencyGraphFilter::default()).unwrap();
+        let html = render_dependency_html(&view).unwrap();
+        assert!(html.contains("\"short_name\":\"opaque.part::name@target\""));
+        assert!(!html.contains("node_labels"));
     }
 
     #[test]
@@ -1248,6 +1349,45 @@ mod tests {
         assert_eq!(data["presentation"]["local_kind"], "local-file");
         assert_eq!(data["presentation"]["root_label"], "All directories");
         assert!(!html.contains("function sourceHtml"));
+    }
+
+    #[test]
+    fn explicit_unit_kind_controls_html_nodes_and_candidates() {
+        for language in ["custom", "cpp"] {
+            let module = LocalModule::new(
+                ModuleId::new(LanguageId::new(language), "opaque"),
+                "folder/item.data",
+            );
+            let analysis = analyze_dependency_graph(std::slice::from_ref(&module), &[]).unwrap();
+            let view =
+                filter_dependency_graph(&analysis, &DependencyGraphFilter::default()).unwrap();
+            for (unit, expected) in [("file", "local-file"), ("module", "local-module")] {
+                let presentation = DependencyExplorerPresentation::new(language, unit);
+                let html =
+                    render_dependency_html_with_presentation(&view, None, &presentation).unwrap();
+                let payload = html
+                    .split("<script id=\"graph-data\" type=\"application/json\">")
+                    .nth(1)
+                    .unwrap()
+                    .split("</script>")
+                    .next()
+                    .unwrap();
+                let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(data["nodes"][0]["kind"], expected);
+                assert_eq!(
+                    data["nodes"][0]["short_name"],
+                    if unit == "file" {
+                        "item.data"
+                    } else {
+                        "opaque"
+                    }
+                );
+                assert_eq!(
+                    html_candidate(&DependencyTarget::LocalModule(module.clone()), expected).kind,
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

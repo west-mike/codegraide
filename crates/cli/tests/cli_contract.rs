@@ -31,6 +31,21 @@ fn global_help_and_version_expose_the_supported_command_surface() {
         assert!(stdout.contains(command), "help should list {command}");
     }
 
+    for command in ["comments", "calls"] {
+        let summary = stdout
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(command))
+            .unwrap();
+        assert!(summary.contains("Rust"), "{summary}");
+        assert!(
+            help_text(&[command, "-h"])
+                .lines()
+                .next()
+                .unwrap()
+                .contains("Rust")
+        );
+    }
+
     let version = run(&["--version"]);
     let stdout = String::from_utf8(version.stdout).expect("version should be UTF-8");
     assert!(version.status.success());

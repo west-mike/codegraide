@@ -4,527 +4,39 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use crate::args::{
+    AnalyzeOutputFormat, Args, CallLanguageArgument, CallOutputFormat, Command,
+    CommentsOutputFormat, DependencyOutputFormat, FileListSelection, InventoryOutputFormat,
+    ReportProfile,
+};
+use clap::Parser;
+mod args;
 
-use codegraide_analyzer_cpp::{
-    CppDependencyResolver, CppResolutionOptions, apply_architecture_to_resolution,
-    resolve_cpp_calls, resolve_cpp_dependencies,
-};
-use codegraide_analyzer_python::{
-    PythonDependencyResolver, PythonEnvironmentSelection, PythonResolutionOptions,
-    resolve_python_calls, resolve_python_dependencies,
-};
 use codegraide_core::{
-    AnalysisJsonReport, AnalysisOptions, AnalyzerCapability, CallDirection, CallGraphAnalysis,
-    CallGraphFilter, CallGraphView, CallJsonReport, DependencyBundleJsonReport,
-    DependencyDirection, DependencyEnvironmentReport, DependencyGraphAnalysis,
-    DependencyGraphFilter, DependencyGraphInputExclusions, DependencyGraphQuery,
+    AnalysisJsonReport, AnalysisOptions, CallGraphAnalysis, CallGraphView, CallJsonReport,
+    DependencyBundleJsonReport, DependencyGraphInputExclusions, DependencyGraphQuery,
     DependencyGraphQueryResult, DependencyGraphView, DependencyJsonReport,
-    DependencyLanguageJsonReport, DependencyNode, DependencyNodeKind, DependencyQueryDirection,
-    DependencyRelationKind, DependencyResolver, DependencyResolverContextReport,
-    DependencyResolverRegistry, DependencyResolverReport, DocumentationJsonReport, FileCategory,
-    GateJsonReport, InventoryJsonReport, InventoryOptions, LanguageId, MeasurementConcept,
-    RepositoryAnalysis, RepositoryInventory, ReviewJsonReport, ReviewOptions, ReviewStatus,
-    UnavailableDependencyLanguage, analyze_call_graph_with_modules, analyze_dependency_graph,
-    analyze_repository, call_node_name, dependency_query_view, explain_dependency_cycles,
-    filter_call_graph, filter_dependency_graph, inventory_repository_with_options,
-    query_dependency_graph, render_call_dot, render_call_html, render_call_html_with_source,
-    render_call_mermaid, render_dependency_dot, render_dependency_mermaid, review_status_code,
+    DependencyLanguageJsonReport, DependencyNode, DependencyNodeKind, DependencyRelationKind,
+    DocumentationJsonReport, FileCategory, GateJsonReport, InventoryJsonReport, InventoryOptions,
+    MeasurementConcept, RepositoryAnalysis, RepositoryInventory, ReviewJsonReport, ReviewOptions,
+    ReviewStatus, UnavailableDependencyLanguage, analyze_repository, call_node_name,
+    explain_dependency_cycles, inventory_repository_with_options, render_call_dot,
+    render_call_html_with_adapters, render_call_mermaid, render_dependency_dot,
+    render_dependency_mermaid, review_status_code,
 };
 
 use crate::bootstrap::{BuiltinAnalyzerFeatures, build_builtin_analyzer_registry};
 
 mod bootstrap;
+mod call_command;
+mod dependency_command;
+use dependency_command::{DependencyRequest, LanguageDependencyRun};
+mod call_resolution;
+use call_command::CallRequest;
 mod output;
 mod report_bundle;
 mod review_context;
 mod review_context_render;
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "codegraide",
-    version,
-    about = "Tool to analyze a code repository",
-    after_help = "Run codegraide <COMMAND> --help for all options, examples and configuration formats.\nUse -h for a short option list; --help includes the full reference."
-)]
-struct Args {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Compare committed Python/C++ functions and retrieve bounded review context
-    #[command(after_help = "Use --help for examples and reference retrieval details.", after_long_help = include_str!("help/review-context.txt"))]
-    ReviewContext(review_context::ReviewContextArgs),
-    /// Inventory the files and languages found in a repository
-    #[command(after_help = "Use --help for examples and configuration details.", after_long_help = include_str!("help/inventory.txt"))]
-    Inventory {
-        /// Path to the repository
-        #[arg(value_name = "PATH", default_value = ".")]
-        path: PathBuf,
-
-        /// Include files matching a repository-relative glob even when Git ignores them
-        #[arg(long, value_name = "GLOB", action = clap::ArgAction::Append)]
-        include_ignored: Vec<String>,
-
-        /// Layer an explicit JSON ruleset over codegraide's embedded defaults
-        #[arg(long, value_name = "PATH")]
-        config: Option<PathBuf>,
-
-        /// Enumerate Git-ignored files and directories for exact counts and paths
-        #[arg(long)]
-        audit_ignored: bool,
-
-        /// Suppress nonfatal configuration and categorization warnings
-        #[arg(long)]
-        no_warnings: bool,
-
-        /// Print category paths (source/documentation/configuration/data/assets/uncategorized/all); terminal-only, may repeat
-        #[arg(long, value_name = "CATEGORY", action = clap::ArgAction::Append)]
-        list_files: Vec<FileListSelection>,
-
-        /// Output format
-        #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Terminal)]
-        format: InventoryOutputFormat,
-    },
-    /// Parse supported source files and report syntax recovery diagnostics
-    #[command(after_help = "Use --help for examples and configuration details.", after_long_help = concat!(include_str!("help/analyze.txt"), include_str!("help/policy.txt")))]
-    Analyze {
-        /// File or directory to analyze
-        #[arg(value_name = "PATH", default_value = ".")]
-        path: PathBuf,
-
-        /// Select repository-relative paths with a full-match regular expression; may repeat
-        #[arg(long = "match", value_name = "REGEX", action = clap::ArgAction::Append)]
-        match_patterns: Vec<String>,
-
-        /// Include files matching a repository-relative glob even when Git ignores them
-        #[arg(long, value_name = "GLOB", action = clap::ArgAction::Append)]
-        include_ignored: Vec<String>,
-
-        /// Print all diagnostics, or diagnostics for one exact file; may repeat
-        #[arg(
-            long,
-            value_name = "FILE",
-            num_args = 0..=1,
-            action = clap::ArgAction::Append,
-            default_missing_value = "__ALL_DIAGNOSTICS__"
-        )]
-        diagnostics: Vec<String>,
-
-        /// Print complete symbols, imports, and measurements, or details for one exact file
-        #[arg(
-            long,
-            value_name = "FILE",
-            num_args = 0..=1,
-            action = clap::ArgAction::Append,
-            default_missing_value = "__ALL_DETAILS__"
-        )]
-        details: Vec<String>,
-
-        /// Load an explicit review policy file
-        #[arg(long, value_name = "PATH")]
-        policy: Option<PathBuf>,
-
-        /// Require human review at this cyclomatic-complexity score
-        #[arg(long, value_name = "SCORE")]
-        complexity_review_at: Option<u64>,
-
-        /// Block at this cyclomatic-complexity score
-        #[arg(long, value_name = "SCORE")]
-        complexity_block_at: Option<u64>,
-
-        /// Disable the policy-file cyclomatic-complexity block threshold
-        #[arg(long, conflicts_with = "complexity_block_at")]
-        no_complexity_block: bool,
-
-        /// Disable Python documentation coverage extraction and reporting
-        #[arg(long, conflicts_with = "documentation_review_below")]
-        no_documentation_coverage: bool,
-
-        /// Include conventional Python test files in documentation coverage
-        #[arg(long, conflicts_with = "no_documentation_coverage")]
-        include_tests: bool,
-
-        /// Require human review when Python documentation coverage is below this percentage
-        #[arg(long, value_name = "PERCENT", value_parser = parse_percentage)]
-        documentation_review_below: Option<u8>,
-
-        /// Exit 0 for pass, 2 for review required, 3 for blocked (errors use 1)
-        #[arg(long)]
-        gate: bool,
-
-        /// JSON profile; review requires --format json, full preserves all facts
-        #[arg(long, value_enum, default_value_t = ReportProfile::Full)]
-        profile: ReportProfile,
-
-        /// Limit rankings and findings in compact output profiles
-        #[arg(long, value_name = "COUNT", value_parser = parse_positive_usize)]
-        top: Option<usize>,
-
-        /// Output format
-        #[arg(long, value_enum, default_value_t = AnalyzeOutputFormat::Terminal)]
-        format: AnalyzeOutputFormat,
-    },
-    /// Report Python module, class, function, and method docstring coverage
-    #[command(after_help = "Use --help for examples and configuration details.", after_long_help = concat!(include_str!("help/comments.txt"), include_str!("help/policy.txt")))]
-    Comments {
-        /// File or directory to analyze
-        #[arg(value_name = "PATH", default_value = ".")]
-        path: PathBuf,
-
-        /// Select repository-relative paths with a full-match regular expression; may repeat
-        #[arg(long = "match", value_name = "REGEX", action = clap::ArgAction::Append)]
-        match_patterns: Vec<String>,
-
-        /// Include files matching a repository-relative glob even when Git ignores them
-        #[arg(long, value_name = "GLOB", action = clap::ArgAction::Append)]
-        include_ignored: Vec<String>,
-
-        /// Load an explicit review policy file
-        #[arg(long, value_name = "PATH")]
-        policy: Option<PathBuf>,
-
-        /// Require human review when Python documentation coverage is below this percentage
-        #[arg(long, value_name = "PERCENT", value_parser = parse_percentage)]
-        documentation_review_below: Option<u8>,
-
-        /// Include conventional Python test files in documentation coverage
-        #[arg(long)]
-        include_tests: bool,
-
-        /// Limit missing and unavailable symbol details
-        #[arg(long, value_name = "COUNT", value_parser = parse_positive_usize)]
-        top: Option<usize>,
-
-        /// Return 0 when the configured threshold passes and 2 when review is required
-        #[arg(long)]
-        gate: bool,
-
-        /// Output format
-        #[arg(long, value_enum, default_value_t = CommentsOutputFormat::Terminal)]
-        format: CommentsOutputFormat,
-    },
-    /// Resolve supported language dependencies and build language-pure graphs
-    #[command(after_help = "Use --help for examples and configuration details.", after_long_help = include_str!("help/dependencies.txt"))]
-    Dependencies {
-        /// Project directory to analyze
-        #[arg(value_name = "PATH", default_value = ".")]
-        path: PathBuf,
-
-        /// Analyze only this dependency language; may repeat
-        #[arg(long, value_name = "LANGUAGE", action = clap::ArgAction::Append)]
-        language: Vec<String>,
-
-        /// C++ compilation database used for header search paths
-        #[arg(long, value_name = "FILE")]
-        compile_commands: Option<PathBuf>,
-
-        /// Python interpreter used for standard-library and installed-package resolution
-        #[arg(long, value_name = "EXECUTABLE", conflicts_with = "venv")]
-        python: Option<PathBuf>,
-
-        /// Virtual-environment directory used for installed-package resolution
-        #[arg(long, value_name = "DIRECTORY", conflicts_with = "python")]
-        venv: Option<PathBuf>,
-
-        /// Focus the view on one local dependency unit; may repeat
-        #[arg(
-            long,
-            value_name = "UNIT",
-            action = clap::ArgAction::Append,
-            conflicts_with_all = ["path_from", "path_to", "closure"]
-        )]
-        focus: Vec<String>,
-
-        /// Traverse dependencies, dependents, or both from a focus or closure root
-        #[arg(long, value_enum, conflicts_with_all = ["path_from", "path_to"])]
-        direction: Option<DependencyDirectionArgument>,
-
-        /// Traversal depth from focused units; zero shows only the focus and its cycle
-        #[arg(long, value_name = "N", requires = "focus")]
-        depth: Option<usize>,
-
-        /// Find the shortest exact local dependency path from this unit
-        #[arg(
-            long,
-            value_name = "UNIT",
-            requires = "path_to",
-            conflicts_with_all = ["focus", "depth", "cycles_only", "closure", "direction"]
-        )]
-        path_from: Option<String>,
-
-        /// Find the shortest exact local dependency path to this unit
-        #[arg(
-            long,
-            value_name = "UNIT",
-            requires = "path_from",
-            conflicts_with_all = ["focus", "depth", "cycles_only", "closure", "direction"]
-        )]
-        path_to: Option<String>,
-
-        /// Show the complete exact local dependency or dependent closure
-        #[arg(
-            long,
-            value_name = "UNIT",
-            conflicts_with_all = ["focus", "depth", "cycles_only", "path_from", "path_to"]
-        )]
-        closure: Option<String>,
-
-        /// Keep only exact dependency relations; remove inferred and uncertain relations
-        #[arg(long)]
-        exact_only: bool,
-
-        /// Show repository-local units and relations, including inferred relations
-        #[arg(long)]
-        local_only: bool,
-
-        /// Show only cyclic local strongly connected components
-        #[arg(long)]
-        cycles_only: bool,
-
-        /// Exclude type-checking-only imports before graph construction
-        #[arg(long)]
-        exclude_type_only: bool,
-
-        /// Exclude imports guarded by ImportError handling before graph construction
-        #[arg(long)]
-        exclude_optional: bool,
-
-        /// Exclude imports inside functions, methods, or lambdas before graph construction
-        #[arg(long)]
-        exclude_callable_local: bool,
-
-        /// Exclude conditionally executed imports before graph construction
-        #[arg(long)]
-        exclude_conditional: bool,
-
-        /// Limit terminal fan-in and fan-out rankings
-        #[arg(long, value_name = "COUNT", value_parser = parse_positive_usize)]
-        top: Option<usize>,
-
-        /// Output format
-        #[arg(long, value_enum, default_value_t = DependencyOutputFormat::Terminal)]
-        format: DependencyOutputFormat,
-
-        /// Write an HTML bundle directory (default: codegraide-dependencies); requires --format html
-        #[arg(long, value_name = "DIRECTORY")]
-        output: Option<PathBuf>,
-
-        /// Open the interactive HTML graph in the default browser
-        #[arg(long)]
-        open: bool,
-    },
-    /// Explore Python or C++ symbols and conservative written-call targets
-    #[command(after_help = "Use --help for examples and configuration details.", after_long_help = include_str!("help/calls.txt"))]
-    Calls {
-        /// Project directory to analyze
-        #[arg(value_name = "PATH", default_value = ".")]
-        path: PathBuf,
-
-        /// Analyze one call language; required when Python and C++ are both present
-        #[arg(long, value_enum)]
-        language: Option<CallLanguageArgument>,
-
-        /// C++ compilation database used only for include visibility metadata
-        #[arg(long, value_name = "FILE")]
-        compile_commands: Option<PathBuf>,
-
-        /// C++ architectural-group definition file
-        #[arg(long, value_name = "FILE")]
-        architecture: Option<PathBuf>,
-
-        /// Python interpreter used for import-boundary resolution
-        #[arg(long, value_name = "EXECUTABLE", conflicts_with = "venv")]
-        python: Option<PathBuf>,
-
-        /// Virtual-environment directory used for import-boundary resolution
-        #[arg(long, value_name = "DIRECTORY", conflicts_with = "python")]
-        venv: Option<PathBuf>,
-
-        /// Focus on one symbol selector such as shop.service::Client.send; may repeat
-        #[arg(long, value_name = "SYMBOL", action = clap::ArgAction::Append)]
-        focus: Vec<String>,
-
-        /// Traverse callers, callees, or both from focused symbols
-        #[arg(long, value_enum, requires = "focus")]
-        direction: Option<CallDirectionArgument>,
-
-        /// Traversal depth from focused symbols
-        #[arg(long, value_name = "N", requires = "focus")]
-        depth: Option<usize>,
-
-        /// Keep only exact call relations; remove inferred and other uncertain relations
-        #[arg(long)]
-        exact_only: bool,
-
-        /// Show project symbols and local calls, including inferred calls
-        #[arg(long)]
-        local_only: bool,
-
-        /// Show only recursive local strongly connected components
-        #[arg(long)]
-        cycles_only: bool,
-
-        /// Output format
-        #[arg(long, value_enum, default_value_t = CallOutputFormat::Terminal)]
-        format: CallOutputFormat,
-
-        /// Write HTML to this file (default: codegraide-call-graph.html); requires --format html
-        #[arg(long, value_name = "FILE")]
-        output: Option<PathBuf>,
-
-        /// Open HTML output in the default browser
-        #[arg(long)]
-        open: bool,
-
-        /// Embed function bodies and call-site context in HTML output
-        #[arg(long)]
-        include_source: bool,
-
-        /// Nested expansion depth, 1-10 (default: 3); requires --include-source and HTML
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=10))]
-        max_expansion_depth: Option<u8>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum CallLanguageArgument {
-    Python,
-    Cpp,
-}
-
-impl CallLanguageArgument {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Python => "python",
-            Self::Cpp => "cpp",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum InventoryOutputFormat {
-    Terminal,
-    Json,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum AnalyzeOutputFormat {
-    Terminal,
-    Json,
-    Gate,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum CommentsOutputFormat {
-    Terminal,
-    Json,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum DependencyOutputFormat {
-    Terminal,
-    Json,
-    Mermaid,
-    Dot,
-    Html,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum CallOutputFormat {
-    Terminal,
-    Json,
-    Html,
-    Mermaid,
-    Dot,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum DependencyDirectionArgument {
-    Dependencies,
-    Dependents,
-    Both,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum CallDirectionArgument {
-    Callers,
-    Callees,
-    Both,
-}
-
-impl From<CallDirectionArgument> for CallDirection {
-    fn from(value: CallDirectionArgument) -> Self {
-        match value {
-            CallDirectionArgument::Callers => Self::Callers,
-            CallDirectionArgument::Callees => Self::Callees,
-            CallDirectionArgument::Both => Self::Both,
-        }
-    }
-}
-
-impl From<DependencyDirectionArgument> for DependencyDirection {
-    fn from(value: DependencyDirectionArgument) -> Self {
-        match value {
-            DependencyDirectionArgument::Dependencies => Self::Dependencies,
-            DependencyDirectionArgument::Dependents => Self::Dependents,
-            DependencyDirectionArgument::Both => Self::Both,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
-enum ReportProfile {
-    Full,
-    Review,
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd, ValueEnum)]
-enum FileListSelection {
-    Source,
-    Documentation,
-    Configuration,
-    Data,
-    Assets,
-    Uncategorized,
-    All,
-}
-
-impl FileListSelection {
-    fn category(self) -> Option<FileCategory> {
-        match self {
-            Self::Source => Some(FileCategory::Source),
-            Self::Documentation => Some(FileCategory::Documentation),
-            Self::Configuration => Some(FileCategory::Configuration),
-            Self::Data => Some(FileCategory::Data),
-            Self::Assets => Some(FileCategory::Assets),
-            Self::Uncategorized => Some(FileCategory::Uncategorized),
-            Self::All => None,
-        }
-    }
-}
-
-fn parse_positive_usize(value: &str) -> Result<usize, String> {
-    let parsed = value
-        .parse::<usize>()
-        .map_err(|_| "COUNT must be a positive integer".to_owned())?;
-    if parsed == 0 {
-        return Err("COUNT must be a positive integer".to_owned());
-    }
-    Ok(parsed)
-}
-
-fn parse_percentage(value: &str) -> Result<u8, String> {
-    let parsed = value
-        .parse::<u8>()
-        .map_err(|_| "PERCENT must be an integer between 1 and 100".to_owned())?;
-    if !(1..=100).contains(&parsed) {
-        return Err("PERCENT must be an integer between 1 and 100".to_owned());
-    }
-    Ok(parsed)
-}
 
 fn execute(terminal: &mut output::Terminal<'_>) -> ExitCode {
     let args = Args::parse();
@@ -542,6 +54,7 @@ fn execute(terminal: &mut output::Terminal<'_>) -> ExitCode {
             terminal,
             path,
             &InventoryOptions {
+                line_counters: crate::bootstrap::builtin_line_counters(),
                 include_ignored: include_ignored.clone(),
                 config_path: config.clone(),
                 audit_ignored: *audit_ignored,
@@ -773,184 +286,18 @@ fn print_json(terminal: &mut output::Terminal<'_>, inventory: &RepositoryInvento
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DependencyRequest<'a> {
-    path: &'a Path,
-    languages: &'a [String],
-    compile_commands: Option<&'a Path>,
-    python: Option<&'a Path>,
-    venv: Option<&'a Path>,
-    focus: &'a [String],
-    direction: Option<DependencyDirectionArgument>,
-    depth: Option<usize>,
-    path_from: Option<&'a str>,
-    path_to: Option<&'a str>,
-    closure: Option<&'a str>,
-    exact_only: bool,
-    local_only: bool,
-    cycles_only: bool,
-    exclusions: DependencyGraphInputExclusions,
-    top: Option<usize>,
-    format: DependencyOutputFormat,
-    output: Option<&'a Path>,
-    open: bool,
-}
-
-struct LanguageDependencyRun {
-    language: String,
-    resolver: DependencyResolverReport,
-    environment: Option<DependencyEnvironmentReport>,
-    summary_lines: Vec<String>,
-    graph: DependencyGraphAnalysis,
-    view: DependencyGraphView,
-    query: Option<DependencyGraphQueryResult>,
-    diagnostics: Vec<String>,
-}
-
 fn run_dependencies(
     terminal: &mut output::Terminal<'_>,
     request: &DependencyRequest<'_>,
 ) -> ExitCode {
-    if request.output.is_some() && request.format != DependencyOutputFormat::Html {
-        eprintln!("error: --output requires --format html");
-        return ExitCode::FAILURE;
-    }
-    if request.open && request.format != DependencyOutputFormat::Html {
-        eprintln!("error: --open requires --format html");
-        return ExitCode::FAILURE;
-    }
-    if request.direction.is_some() && request.focus.is_empty() && request.closure.is_none() {
-        eprintln!("error: --direction requires --focus or --closure");
-        return ExitCode::FAILURE;
-    }
-    if request.closure.is_some() && request.direction == Some(DependencyDirectionArgument::Both) {
-        eprintln!("error: --closure direction must be dependencies or dependents, not both");
-        return ExitCode::FAILURE;
-    }
-    let python_environment = request
-        .python
-        .map(|path| PythonEnvironmentSelection::Interpreter(path.to_path_buf()))
-        .or_else(|| {
-            request
-                .venv
-                .map(|path| PythonEnvironmentSelection::VirtualEnvironment(path.to_path_buf()))
-        });
-    let mut dependency_registry = DependencyResolverRegistry::new();
-    for resolver in [
-        Box::new(CppDependencyResolver::new(CppResolutionOptions {
-            compilation_database: request.compile_commands.map(Path::to_path_buf),
-        })) as Box<dyn DependencyResolver>,
-        Box::new(PythonDependencyResolver::new(PythonResolutionOptions {
-            environment: python_environment,
-        })) as Box<dyn DependencyResolver>,
-    ] {
-        if let Err(error) = dependency_registry.register(resolver) {
-            eprintln!("error: could not register dependency resolver: {error}");
-            return ExitCode::FAILURE;
-        }
-    }
-    let supported = dependency_registry
-        .languages()
-        .map(|language| language.as_str().to_owned())
-        .collect::<BTreeSet<_>>();
-    let requested = request
-        .languages
-        .iter()
-        .map(|language| language.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    if let Some(language) = requested
-        .iter()
-        .find(|language| !supported.contains(language.as_str()))
-    {
-        eprintln!(
-            "error: dependency resolver {language:?} is not installed; installed resolvers: {}",
-            supported.iter().cloned().collect::<Vec<_>>().join(", ")
-        );
-        return ExitCode::FAILURE;
-    }
-    let metadata = match request.path.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            eprintln!(
-                "error: cannot access dependency project {}: {error}",
-                request.path.display()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    if !metadata.is_dir() {
-        eprintln!(
-            "error: dependency analysis requires a project directory: {}",
-            request.path.display()
-        );
-        return ExitCode::FAILURE;
-    }
-
-    let mut registry = match build_builtin_analyzer_registry(BuiltinAnalyzerFeatures {
-        documentation: false,
-    }) {
-        Ok(registry) => registry,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let analysis = match analyze_repository(
-        &AnalysisOptions {
-            target: request.path.to_path_buf(),
-            ..AnalysisOptions::default()
-        },
-        &mut registry,
-    ) {
-        Ok(analysis) => analysis,
-        Err(error) => {
-            eprintln!(
-                "error: failed to analyze dependency project {}: {error}",
-                request.path.display()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let present = analysis
-        .analyzers
-        .iter()
-        .filter(|run| !run.files.is_empty())
-        .map(|run| run.descriptor.language.as_str().to_owned())
-        .collect::<BTreeSet<_>>();
-    let selected = supported
-        .iter()
-        .filter(|language| {
-            (requested.is_empty() && present.contains(*language)) || requested.contains(*language)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if request.compile_commands.is_some() && !selected.iter().any(|language| language == "cpp") {
-        eprintln!("error: --compile-commands requires the C++ dependency resolver");
-        return ExitCode::FAILURE;
-    }
-    if selected.len() > 1 && selectors_need_language(request) {
-        eprintln!(
-            "error: graph selectors in a multi-language run must use language:identity, such as python:shop.api or cpp:src/main.cpp"
-        );
-        return ExitCode::FAILURE;
-    }
-
-    let mut runs = Vec::new();
-    for language in selected {
-        let language_id = LanguageId::new(&language);
-        let resolver = dependency_registry
-            .get(&language_id)
-            .expect("selected dependency resolver must be registered");
-        let result = build_dependency_run(&analysis, request, resolver);
-        match result {
-            Ok(run) => runs.push(run),
+    let dependency_command::PreparedDependencies { runs, unavailable } =
+        match dependency_command::prepare(request) {
+            Ok(prepared) => prepared,
             Err(error) => {
                 eprintln!("error: {error}");
                 return ExitCode::FAILURE;
             }
-        }
-    }
-    runs.sort_by(|left, right| left.language.cmp(&right.language));
+        };
     for run in &runs {
         for diagnostic in &run.diagnostics {
             eprintln!("warning[{}]: {diagnostic}", run.language);
@@ -967,17 +314,6 @@ fn run_dependencies(
             );
         }
     }
-    let unavailable = analysis
-        .inventory_languages
-        .keys()
-        .filter(|language| !supported.contains(language.as_str()))
-        .map(|language| UnavailableDependencyLanguage {
-            language: language.as_str().to_owned(),
-            status: "resolver-not-installed",
-            installation_hint: None,
-        })
-        .collect::<Vec<_>>();
-
     match request.format {
         DependencyOutputFormat::Terminal => {
             print_dependency_bundle_summary(terminal, request.path, &runs, &unavailable, request);
@@ -1002,150 +338,6 @@ fn run_dependencies(
             request.open,
         ),
     }
-}
-
-fn selectors_need_language(request: &DependencyRequest<'_>) -> bool {
-    request
-        .focus
-        .iter()
-        .map(String::as_str)
-        .chain(request.path_from)
-        .chain(request.path_to)
-        .chain(request.closure)
-        .any(|selector| !selector.contains(':'))
-}
-
-fn selector_for_language(selector: &str, language: &str) -> Option<String> {
-    match selector.split_once(':') {
-        Some((prefix, value)) => (prefix == language).then(|| value.to_owned()),
-        None => Some(selector.to_owned()),
-    }
-}
-
-fn graph_projection(
-    language: &str,
-    graph: &DependencyGraphAnalysis,
-    request: &DependencyRequest<'_>,
-) -> Result<(DependencyGraphView, Option<DependencyGraphQueryResult>), String> {
-    let focus_modules = request
-        .focus
-        .iter()
-        .filter_map(|selector| selector_for_language(selector, language))
-        .collect::<Vec<_>>();
-    let query = match (request.path_from, request.path_to, request.closure) {
-        (Some(from), Some(to), _) => {
-            let from = selector_for_language(from, language);
-            let to = selector_for_language(to, language);
-            match (from, to) {
-                (Some(from), Some(to)) => Some(DependencyGraphQuery::ShortestPath { from, to }),
-                (None, None) => None,
-                _ => return Err("dependency path endpoints must use the same language".to_owned()),
-            }
-        }
-        (_, _, Some(module)) => {
-            selector_for_language(module, language).map(|module| DependencyGraphQuery::Closure {
-                module,
-                direction: match request.direction {
-                    Some(DependencyDirectionArgument::Dependents) => {
-                        DependencyQueryDirection::Dependents
-                    }
-                    _ => DependencyQueryDirection::Dependencies,
-                },
-            })
-        }
-        _ => None,
-    };
-    let query_result = query
-        .as_ref()
-        .map(|query| query_dependency_graph(graph, query))
-        .transpose()
-        .map_err(|error| format!("could not query {language} dependency graph: {error}"))?;
-    let mut view = if let Some(result) = &query_result {
-        dependency_query_view(graph, result)
-    } else {
-        filter_dependency_graph(
-            graph,
-            &DependencyGraphFilter {
-                focus_modules,
-                direction: request
-                    .direction
-                    .map(Into::into)
-                    .unwrap_or(DependencyDirection::Both),
-                depth: request.depth.unwrap_or(1),
-                exact_only: request.exact_only,
-                local_only: request.local_only,
-                cycles_only: request.cycles_only,
-            },
-        )
-        .map_err(|error| format!("could not filter {language} dependency graph: {error}"))?
-    };
-    for node in &mut view.nodes {
-        node.id = format!("{language}_{}", node.id);
-    }
-    Ok((view, query_result))
-}
-
-fn build_dependency_run(
-    analysis: &RepositoryAnalysis,
-    request: &DependencyRequest<'_>,
-    resolver: &dyn DependencyResolver,
-) -> Result<LanguageDependencyRun, String> {
-    let descriptor = resolver.descriptor();
-    let language = descriptor.language.as_str();
-    let resolution = resolver
-        .resolve(analysis)
-        .map_err(|error| format!("could not resolve {language} dependencies: {error}"))?;
-    let included = resolution
-        .resolutions
-        .iter()
-        .filter(|resolution| request.exclusions.retains(&resolution.reference))
-        .cloned()
-        .collect::<Vec<_>>();
-    let graph = analyze_dependency_graph(&resolution.local_units, &included)
-        .map_err(|error| format!("could not build {language} dependency graph: {error}"))?;
-    let (view, query) = graph_projection(language, &graph, request)?;
-    let environment_report = resolution
-        .metadata
-        .get("environment-selection")
-        .map(|selection| DependencyEnvironmentReport {
-            selection: selection.clone(),
-            implementation: resolution.metadata["environment-implementation"].clone(),
-            python_version: resolution.metadata["environment-version"].clone(),
-            virtual_environment: resolution.metadata["environment-is-virtual"] == "true",
-            distribution_count: resolution.metadata["environment-distributions"]
-                .parse()
-                .expect("resolver distribution count must be numeric"),
-        });
-    Ok(LanguageDependencyRun {
-        language: language.to_owned(),
-        resolver: DependencyResolverReport {
-            id: descriptor.id.clone(),
-            version: descriptor.version.clone(),
-            definition_version: descriptor.definition_version.clone(),
-            unit_kind: descriptor.local_unit_kind.as_str(),
-            hierarchy_behavior: descriptor.hierarchy_behavior.clone(),
-            resolution_capabilities: descriptor.resolution_capabilities.clone(),
-            status: "available",
-            context: resolution
-                .context_coverage
-                .iter()
-                .map(|context| DependencyResolverContextReport {
-                    kind: context.kind.clone(),
-                    selected: context.selected,
-                    total: context.total,
-                    supported: context.supported,
-                    unsupported: context.unsupported,
-                })
-                .collect(),
-            limitations: descriptor.limitations.clone(),
-        },
-        environment: environment_report,
-        summary_lines: resolution.summary_lines,
-        graph,
-        view,
-        query,
-        diagnostics: resolution.diagnostics,
-    })
 }
 
 fn print_dependency_query(
@@ -1197,7 +389,8 @@ fn print_dependency_bundle_json(
                 run.environment.clone(),
                 run.query.as_ref(),
                 request.exclusions,
-            ),
+            )
+            .with_local_unit_kind(run.local_unit_kind),
         })
         .collect();
     match serde_json::to_string_pretty(&DependencyBundleJsonReport::new(languages, unavailable)) {
@@ -1291,10 +484,22 @@ fn emit_dependency_html_bundle(
         }
     };
     for (run, (_, filename)) in runs.iter().zip(&language_pages) {
-        let presentation = codegraide_core::DependencyExplorerPresentation::new(
+        let mut presentation = codegraide_core::DependencyExplorerPresentation::new(
             &run.language,
             run.resolver.unit_kind,
         );
+        presentation.node_labels = run.node_labels.clone();
+        presentation
+            .provenance
+            .insert("resolver".into(), run.resolver.id.clone());
+        presentation
+            .provenance
+            .insert("resolver_version".into(), run.resolver.version.clone());
+        presentation.provenance.insert(
+            "resolver_definition".into(),
+            run.resolver.definition_version.clone(),
+        );
+        presentation.provenance.extend(run.input_provenance.clone());
         let rendered = codegraide_core::render_dependency_html_with_presentation(
             &run.view,
             run.query.as_ref(),
@@ -1819,215 +1024,16 @@ fn dependency_node_name(node: &DependencyNode) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CallRequest<'a> {
-    path: &'a Path,
-    language: Option<CallLanguageArgument>,
-    compile_commands: Option<&'a Path>,
-    architecture: Option<&'a Path>,
-    python: Option<&'a Path>,
-    venv: Option<&'a Path>,
-    focus: &'a [String],
-    direction: Option<CallDirectionArgument>,
-    depth: Option<usize>,
-    exact_only: bool,
-    local_only: bool,
-    cycles_only: bool,
-    format: CallOutputFormat,
-    output: Option<&'a Path>,
-    open: bool,
-    include_source: bool,
-    max_expansion_depth: Option<u8>,
-}
-
 fn run_calls(terminal: &mut output::Terminal<'_>, request: &CallRequest<'_>) -> ExitCode {
-    if request.output.is_some() && request.format != CallOutputFormat::Html {
-        eprintln!("error: --output requires --format html");
-        return ExitCode::FAILURE;
-    }
-    if request.open && request.format != CallOutputFormat::Html {
-        eprintln!("error: --open requires --format html");
-        return ExitCode::FAILURE;
-    }
-    if request.include_source && request.format != CallOutputFormat::Html {
-        eprintln!("error: --include-source requires --format html");
-        return ExitCode::FAILURE;
-    }
-    if request.max_expansion_depth.is_some()
-        && (!request.include_source || request.format != CallOutputFormat::Html)
-    {
-        eprintln!("error: --max-expansion-depth requires --include-source and --format html");
-        return ExitCode::FAILURE;
-    }
-    if !request.path.is_dir() {
-        eprintln!(
-            "error: call analysis requires a project directory: {}",
-            request.path.display()
-        );
-        return ExitCode::FAILURE;
-    }
-    let mut registry = match build_builtin_analyzer_registry(BuiltinAnalyzerFeatures {
-        documentation: false,
-    }) {
-        Ok(registry) => registry,
+    let call_command::PreparedCalls {
+        language,
+        graph,
+        view,
+        diagnostics,
+    } = match call_command::prepare(request) {
+        Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let analysis = match analyze_repository(
-        &AnalysisOptions {
-            target: request.path.to_path_buf(),
-            ..AnalysisOptions::default()
-        },
-        &mut registry,
-    ) {
-        Ok(analysis) => analysis,
-        Err(error) => {
-            eprintln!("error: failed to analyze call project: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let present_languages = analysis
-        .analyzers
-        .iter()
-        .filter(|run| {
-            !run.files.is_empty()
-                && run
-                    .descriptor
-                    .capabilities
-                    .contains(&AnalyzerCapability::CallReferences)
-        })
-        .map(|run| run.descriptor.language.as_str())
-        .collect::<BTreeSet<_>>();
-    let language = match request.language {
-        Some(language) if present_languages.contains(language.as_str()) => language,
-        Some(language) => {
-            eprintln!(
-                "error: no {} files with call analysis support were found",
-                language.as_str()
-            );
-            return ExitCode::FAILURE;
-        }
-        None if present_languages.len() == 1 => {
-            if present_languages.contains("cpp") {
-                CallLanguageArgument::Cpp
-            } else {
-                CallLanguageArgument::Python
-            }
-        }
-        None if present_languages.len() > 1 => {
-            eprintln!(
-                "error: call analysis found Python and C++; select --language python or --language cpp"
-            );
-            return ExitCode::FAILURE;
-        }
-        None => {
-            eprintln!("error: no files with call analysis support were found");
-            return ExitCode::FAILURE;
-        }
-    };
-    if language == CallLanguageArgument::Cpp && (request.python.is_some() || request.venv.is_some())
-    {
-        eprintln!("error: --python and --venv apply only to --language python");
-        return ExitCode::FAILURE;
-    }
-    if language == CallLanguageArgument::Python
-        && (request.compile_commands.is_some() || request.architecture.is_some())
-    {
-        eprintln!("error: --compile-commands and --architecture apply only to --language cpp");
-        return ExitCode::FAILURE;
-    }
-    let (symbols, resolutions, diagnostics, language_modules) = match language {
-        CallLanguageArgument::Python => {
-            let environment = request
-                .python
-                .map(|path| PythonEnvironmentSelection::Interpreter(path.to_path_buf()))
-                .or_else(|| {
-                    request.venv.map(|path| {
-                        PythonEnvironmentSelection::VirtualEnvironment(path.to_path_buf())
-                    })
-                });
-            let dependencies = match resolve_python_dependencies(
-                &analysis,
-                &PythonResolutionOptions { environment },
-            ) {
-                Ok(resolution) => resolution,
-                Err(error) => {
-                    eprintln!("error: could not resolve Python imports for call analysis: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let resolution = resolve_python_calls(&analysis, &dependencies);
-            let diagnostics: Vec<String> = dependencies
-                .diagnostics
-                .iter()
-                .chain(resolution.diagnostics.iter())
-                .cloned()
-                .collect();
-            (
-                resolution.symbols,
-                resolution.resolutions,
-                diagnostics,
-                Vec::new(),
-            )
-        }
-        CallLanguageArgument::Cpp => {
-            let dependencies = match resolve_cpp_dependencies(
-                &analysis,
-                &CppResolutionOptions {
-                    compilation_database: request.compile_commands.map(Path::to_path_buf),
-                },
-            ) {
-                Ok(resolution) => resolution,
-                Err(error) => {
-                    eprintln!("error: could not resolve C++ includes for call analysis: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut resolution = resolve_cpp_calls(&analysis, &dependencies);
-            if let Some(path) = request.architecture {
-                if let Err(error) = apply_architecture_to_resolution(path, &mut resolution) {
-                    eprintln!("error: {error}");
-                    return ExitCode::FAILURE;
-                }
-            }
-            let diagnostics: Vec<String> = dependencies
-                .diagnostics
-                .iter()
-                .chain(resolution.diagnostics.iter())
-                .cloned()
-                .collect();
-            (
-                resolution.symbols,
-                resolution.resolutions,
-                diagnostics,
-                resolution.modules,
-            )
-        }
-    };
-    let graph = match analyze_call_graph_with_modules(&symbols, &resolutions, language_modules) {
-        Ok(graph) => graph,
-        Err(error) => {
-            eprintln!("error: invalid call graph: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let filter = CallGraphFilter {
-        focus_symbols: request.focus.to_vec(),
-        direction: request
-            .direction
-            .map(Into::into)
-            .unwrap_or(CallDirection::Both),
-        depth: request.depth.unwrap_or(1),
-        exact_only: request.exact_only,
-        local_only: request.local_only,
-        cycles_only: request.cycles_only,
-    };
-    let view = match filter_call_graph(&graph, &filter) {
-        Ok(view) => view,
-        Err(error) => {
-            eprintln!("error: could not filter call graph: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -2050,11 +1056,16 @@ fn run_calls(terminal: &mut output::Terminal<'_>, request: &CallRequest<'_>) -> 
             ExitCode::SUCCESS
         }
         CallOutputFormat::Json => {
-            match serde_json::to_string_pretty(&CallJsonReport::from_analysis_for_language(
-                language.as_str(),
-                &graph,
-                &view,
-            )) {
+            match serde_json::to_string_pretty(
+                &CallJsonReport::from_analysis_for_language(language.as_str(), &graph, &view)
+                    .with_analyzer_definitions(match language {
+                        CallLanguageArgument::Rust => codegraide_analyzer_rust::CALL_DEFINITIONS,
+                        CallLanguageArgument::Cpp => codegraide_analyzer_cpp::CALL_DEFINITIONS,
+                        CallLanguageArgument::Python => {
+                            codegraide_analyzer_python::CALL_DEFINITIONS
+                        }
+                    }),
+            ) {
                 Ok(json) => {
                     terminal.line(format_args!("{json}"));
                     ExitCode::SUCCESS
@@ -2170,11 +1181,12 @@ fn emit_call_html(
     output: Option<&Path>,
     open: bool,
 ) -> ExitCode {
-    let html = match include_source {
-        true => render_call_html_with_source(view, project_root, max_expansion_depth)
-            .map_err(|error| error.to_string()),
-        false => render_call_html(view).map_err(|error| error.to_string()),
-    };
+    let html = render_call_html_with_adapters(
+        view,
+        include_source.then_some(project_root),
+        max_expansion_depth,
+        include_str!("explorer_adapters.js"),
+    );
     let html = match html {
         Ok(html) => html,
         Err(error) => {
@@ -2299,9 +1311,7 @@ fn run_comments(terminal: &mut output::Terminal<'_>, request: &CommentsRequest<'
 
 fn documentation_review_status(analysis: &RepositoryAnalysis) -> ReviewStatus {
     if analysis.review.findings.iter().any(|finding| {
-        finding
-            .rule_id
-            .starts_with("python-documentation-coverage-")
+        finding.rule_id.contains("documentation-coverage-")
             && finding.required_action == codegraide_core::RequiredAction::HumanReview
     }) {
         ReviewStatus::HumanReviewRequired
@@ -2399,11 +1409,12 @@ fn print_documentation_summary(
             ));
         }
     }
-    for finding in analysis.review.findings.iter().filter(|finding| {
-        finding
-            .rule_id
-            .starts_with("python-documentation-coverage-")
-    }) {
+    for finding in analysis
+        .review
+        .findings
+        .iter()
+        .filter(|finding| finding.rule_id.contains("documentation-coverage-"))
+    {
         terminal.line(format_args!("\nReview: {}", finding.message));
     }
 }
@@ -3257,6 +2268,10 @@ fn print_summary(
     }
 
     terminal.line(format_args!("\nPhysical line counts:"));
+    terminal.line(format_args!(
+        "  Files without a registered counter: {}",
+        inventory.line_counts.uncounted_files.len()
+    ));
     terminal.line(format_args!(
         "  Files analyzed: {}",
         inventory.line_counts.total.files

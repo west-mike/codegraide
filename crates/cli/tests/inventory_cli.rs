@@ -32,6 +32,7 @@ fn prints_human_readable_summary_and_selected_category_paths() {
 
     assert!(output.status.success(), "{stderr}");
     assert!(stdout.contains("Inventoried files: 2"));
+    assert!(stdout.contains("Files without a registered counter: 1"));
     assert!(stdout.contains("Source files: 1"));
     assert!(stdout.contains("Source lines: 1"));
     assert!(stdout.contains("documentation: 1"));
@@ -138,7 +139,7 @@ fn prints_deterministic_versioned_json_with_line_counts() {
     assert!(second.status.success());
     assert!(first.stderr.is_empty());
     assert_eq!(first_stdout, second_stdout);
-    assert_eq!(report["report_schema_version"], "0.2.0");
+    assert_eq!(report["report_schema_version"], "0.4.0");
     assert_eq!(report["analysis"]["kind"], "inventory");
     assert_eq!(
         report["analysis"]["definition_version"],
@@ -149,6 +150,19 @@ fn prints_deterministic_versioned_json_with_line_counts() {
     assert_eq!(
         report["inventory"]["categories"]["source"]["files"][0],
         "main.py"
+    );
+    assert_eq!(report["inventory"]["line_counts"]["evaluated"], true);
+    assert_eq!(
+        report["inventory"]["line_counts"]["aggregation_definition_version"],
+        "physical-line-aggregation-v1"
+    );
+    assert_eq!(
+        report["inventory"]["line_counts"]["counter_definitions"]["python"],
+        serde_json::json!({"id":"python-lexical-lines", "version":"1"})
+    );
+    assert_eq!(
+        report["inventory"]["line_counts"]["uncounted_files"],
+        serde_json::json!(["README.md"])
     );
     assert_eq!(report["inventory"]["line_counts"]["total"]["files"], 1);
     assert_eq!(

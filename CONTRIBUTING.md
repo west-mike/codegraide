@@ -32,3 +32,27 @@ Language-specific rules belong in their respective analyzer. Core is meant to be
 
 Graph UI integration and per-language offline files are documented in
 [EXPLORER_ADAPTERS.md](EXPLORER_ADAPTERS.md).
+
+## Architecture and maintenance review
+
+Run `python3 scripts/check_architecture.py` to check the foundational core layers
+and source-level dependency cycles. It is a conservative source scanner, not a
+Rust semantic resolver. The normal verification entry point runs it along with
+Rust checks, JavaScript syntax checks, pinned Prettier 3.6.2 formatting and Node
+regressions. Node/npm and Python 3 are required; the first formatter run may
+retrieve the pinned package from the npm registry.
+
+Run `python3 scripts/audit.py --output /path/outside/repository` for a fresh release
+build and a linked maintenance review. The output directory must be empty. Use
+`--match` repeatedly for explicit metric scope; dependency and call graphs retain
+repository scope, including tests/fixtures. `provenance.json` records the binary
+hash, working-tree status, analyzer versions and scopes. Graph/source links point
+to the ranked callable. The preset does not infer overall quality, churn or ERDs.
+
+See [library architecture](LIBRARY_ARCHITECTURE.md) for extension contracts,
+compatibility notes and intentionally retained language-specific behavior.
+
+The verification script also compiles/runs the labeled Rust call corpus and checks
+its public JSON evidence. Its output distinguishes wrong claims from abstentions;
+inspect the recovery rate and individual cases even when the wrong-claim gate
+passes. `scripts/audit.py` includes these results when auditing this repository.

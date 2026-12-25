@@ -264,6 +264,10 @@ fn bounds_unresolved_calls_and_bad_references_are_explicit() {
             .contains_key("changed-symbol-limit")
     );
     let full = json(root, &["--base", &base, "--head", &head]);
+    assert_eq!(
+        report["changes"], full["changes"],
+        "body limits must not hide the change index"
+    );
     assert!(
         full["relations"]
             .as_array()
@@ -358,7 +362,11 @@ fn line_moves_type_only_changes_and_unsupported_files_are_reported_honestly() {
         "body.cpp",
         "// shift the unchanged function\n\nint value() { return 1; }\n",
     );
-    put(root, "script.rs", "fn new_function() -> i32 { 1 }\n");
+    put(
+        root,
+        "script.go",
+        "package main\nfunc newFunction() int { return 1 }\n",
+    );
     let head = commit(root);
     let report = json(root, &["--base", &base, "--head", &head]);
     assert!(report["changes"].as_array().unwrap().is_empty());
@@ -368,7 +376,7 @@ fn line_moves_type_only_changes_and_unsupported_files_are_reported_honestly() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["after"] == "script.rs" && f["analysis"] == "unsupported-file")
+            .any(|f| f["after"] == "script.go" && f["analysis"] == "unsupported-file")
     );
     assert!(
         report["files"]
@@ -1101,4 +1109,64 @@ fn line_shifts_in_anonymous_cpp_namespaces_are_not_function_changes() {
     commit(root);
     let changed = json(root, &["--base", &head]);
     assert_eq!(changed["changes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn rust_committed_context_keeps_calls_types_and_retrievable_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["checkout", "-qb", "codex/rust-fixture"]);
+    put(
+        root,
+        "Cargo.toml",
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    put(
+        root,
+        "src/lib.rs",
+        "pub struct Value { pub count: usize }\nfn helper() {}\npub fn run(value: Value) -> usize { helper(); value.count }\nfn caller(value: Value) { run(value); }\n",
+    );
+    let base = commit(root);
+    put(
+        root,
+        "src/lib.rs",
+        "pub struct Value { pub count: usize }\nfn helper() {}\npub fn run(value: Value) -> usize { helper(); value.count + 1 }\nfn caller(value: Value) { run(value); }\n",
+    );
+    let head = commit(root);
+    // Workspace content must not leak into a committed comparison.
+    put(root, "src/lib.rs", "uncommitted and deliberately invalid");
+    put(root, "Cargo.toml", "invalid uncommitted manifest");
+    let report = json(
+        root,
+        &["--base", &base, "--head", &head, "--include-callees"],
+    );
+    assert_eq!(report["language"], "rust");
+    let output = report.to_string();
+    assert!(output.contains("demo::run"));
+    assert!(output.contains("demo::helper"));
+    assert!(output.contains("demo::caller"));
+    assert!(output.contains("value.count + 1"));
+    assert!(!output.contains("uncommitted"));
+    assert_eq!(
+        report,
+        json(
+            root,
+            &["--base", &base, "--head", &head, "--include-callees"]
+        )
+    );
+    fn find_reference(value: &Value) -> Option<&str> {
+        match value {
+            Value::Object(map) => map
+                .get("reference")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("rc1:"))
+                .or_else(|| map.values().find_map(find_reference)),
+            Value::Array(values) => values.iter().find_map(find_reference),
+            _ => None,
+        }
+    }
+    let reference = find_reference(&report).expect("snapshot-qualified reference");
+    let retrieved = json(root, &["--body", reference]);
+    assert!(retrieved["code"]["text"].as_str().is_some());
 }

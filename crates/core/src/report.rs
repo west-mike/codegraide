@@ -1,19 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::lines::RepositoryLineCounts;
-use crate::review::{ReviewEvaluation, review_status_code};
+use crate::source_json::JsonSourceSpan;
 
-pub const INVENTORY_REPORT_SCHEMA_VERSION: &str = "0.2.0";
-pub const SYNTAX_REPORT_SCHEMA_VERSION: &str = "0.8.0";
+use crate::review_model::{ReviewEvaluation, review_status_code};
+
+pub const INVENTORY_REPORT_SCHEMA_VERSION: &str = "0.4.0";
+pub const SYNTAX_REPORT_SCHEMA_VERSION: &str = "0.13.0";
 pub const INVENTORY_REPORT_DEFINITION_VERSION: &str = "inventory-report-v1";
-pub const PHYSICAL_LINE_DEFINITION_VERSION: &str = "physical-lines-v1";
-pub const SYNTAX_ANALYSIS_DEFINITION_VERSION: &str = "syntax-analysis-v6";
+pub const PHYSICAL_LINE_AGGREGATION_VERSION: &str = "physical-line-aggregation-v1";
+pub const SYNTAX_ANALYSIS_DEFINITION_VERSION: &str = "syntax-analysis-v9";
 pub const REVIEW_REPORT_SCHEMA_VERSION: &str = "0.3.0";
 pub const GATE_REPORT_SCHEMA_VERSION: &str = "0.3.0";
-pub const REVIEW_ANALYSIS_DEFINITION_VERSION: &str = "review-analysis-v3";
+pub const REVIEW_ANALYSIS_DEFINITION_VERSION: &str = "review-analysis-v4";
 pub const DOCUMENTATION_REPORT_SCHEMA_VERSION: &str = "0.1.0";
 
 #[cfg(unix)]
@@ -21,82 +21,7 @@ const JSON_PATH_ENCODING: &str = "utf8-with-percent-encoded-bytes";
 #[cfg(not(unix))]
 const JSON_PATH_ENCODING: &str = "normalized-utf8";
 
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub enum FileCategory {
-    Source,
-    Documentation,
-    Configuration,
-    Data,
-    Assets,
-    Uncategorized,
-}
-
-impl FileCategory {
-    pub const ALL: [Self; 6] = [
-        Self::Source,
-        Self::Documentation,
-        Self::Configuration,
-        Self::Data,
-        Self::Assets,
-        Self::Uncategorized,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Source => "source",
-            Self::Documentation => "documentation",
-            Self::Configuration => "configuration",
-            Self::Data => "data",
-            Self::Assets => "assets",
-            Self::Uncategorized => "uncategorized",
-        }
-    }
-
-    pub fn from_name(value: &str) -> Option<Self> {
-        match value {
-            "source" => Some(Self::Source),
-            "documentation" => Some(Self::Documentation),
-            "configuration" => Some(Self::Configuration),
-            "data" => Some(Self::Data),
-            "assets" => Some(Self::Assets),
-            "uncategorized" => Some(Self::Uncategorized),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
-pub struct LanguageId(String);
-
-impl LanguageId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ExtensionId(String);
-
-impl ExtensionId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct InventoryDiagnostic {
-    pub code: &'static str,
-    pub message: String,
-}
-
+pub use crate::source_model::*;
 #[derive(Debug, Serialize)]
 pub struct InventoryJsonReport {
     pub report_schema_version: &'static str,
@@ -146,9 +71,18 @@ pub struct JsonIgnored {
 
 #[derive(Debug, Serialize)]
 pub struct JsonLineCounts {
-    pub definition_version: &'static str,
+    pub evaluated: bool,
+    pub uncounted_files: Vec<String>,
+    pub aggregation_definition_version: &'static str,
     pub total: JsonLineCountValues,
     pub by_language: BTreeMap<String, JsonLineCountValues>,
+    pub counter_definitions: BTreeMap<String, Option<JsonLineCounterDefinition>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonLineCounterDefinition {
+    pub id: String,
+    pub version: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -311,8 +245,99 @@ pub struct JsonAnalysisCounts {
 }
 
 #[derive(Debug, Serialize)]
+pub struct JsonGenericParameter {
+    pub kind: &'static str,
+    pub name: String,
+    pub spelling: String,
+    pub type_spelling: Option<String>,
+    pub bounds: Option<String>,
+    pub default: Option<String>,
+    pub span: JsonSourceSpan,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonGenericDeclaration {
+    pub parameters: Vec<JsonGenericParameter>,
+    pub constraints: Option<String>,
+    pub span: JsonSourceSpan,
+    pub complete: bool,
+}
+
+impl JsonGenericDeclaration {
+    fn from_declaration(declaration: &crate::GenericDeclaration) -> Self {
+        Self {
+            parameters: declaration
+                .parameters
+                .iter()
+                .map(|parameter| JsonGenericParameter {
+                    kind: parameter.kind.as_str(),
+                    name: parameter.name.clone(),
+                    spelling: parameter.spelling.clone(),
+                    type_spelling: parameter.type_spelling.clone(),
+                    bounds: parameter.bounds.clone(),
+                    default: parameter.default.clone(),
+                    span: JsonSourceSpan::from_span(parameter.span),
+                })
+                .collect(),
+            constraints: declaration.constraints.clone(),
+            span: JsonSourceSpan::from_span(declaration.span),
+            complete: declaration.complete,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonDeclarationVisibility {
+    pub kind: &'static str,
+    pub restriction: Option<String>,
+    pub span: JsonSourceSpan,
+    pub complete: bool,
+}
+
+impl JsonDeclarationVisibility {
+    fn from_declaration(declaration: &crate::DeclarationVisibility) -> Self {
+        let (kind, restriction) = match &declaration.visibility {
+            crate::WrittenVisibility::Public => ("public", None),
+            crate::WrittenVisibility::Restricted(scope) => ("restricted", Some(scope.clone())),
+            crate::WrittenVisibility::Inherited => ("inherited", None),
+            crate::WrittenVisibility::Unknown => ("unknown", None),
+        };
+        Self {
+            kind,
+            restriction,
+            span: JsonSourceSpan::from_span(declaration.span),
+            complete: declaration.complete,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonTypeImplementation {
+    pub header_stable: Option<bool>,
+    pub declared_methods: Option<Vec<String>>,
+    pub target: String,
+    pub interface: Option<String>,
+    pub parameters: Vec<String>,
+    pub constraints: Option<String>,
+    pub span: JsonSourceSpan,
+    pub complete: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonCallableMemberInventory {
+    pub span: JsonSourceSpan,
+    pub names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct JsonFileAnalysis {
+    pub callable_member_inventories: Vec<JsonCallableMemberInventory>,
     pub path: String,
+    pub file_attributes: Vec<JsonDecorator>,
+    pub lexical_scopes: Vec<JsonSourceSpan>,
+    pub type_implementations: Vec<JsonTypeImplementation>,
+    pub generic_declarations: Vec<JsonGenericDeclaration>,
+    pub declaration_visibility: Vec<JsonDeclarationVisibility>,
     pub status: &'static str,
     pub diagnostics: Vec<JsonAnalysisDiagnostic>,
     pub symbols: Vec<JsonSymbol>,
@@ -446,6 +471,7 @@ pub struct JsonDocumentationCoverage {
     pub skipped_test_files: usize,
     pub unsupported_selected_files: usize,
     pub counts: JsonDocumentationCounts,
+    pub by_audience: BTreeMap<String, JsonDocumentationCounts>,
     pub by_kind: BTreeMap<String, JsonDocumentationCounts>,
     pub files: Vec<JsonDocumentationFile>,
     pub missing_symbol_count: usize,
@@ -568,6 +594,9 @@ pub struct JsonCallReference {
     pub form: &'static str,
     pub receiver: Option<String>,
     pub receiver_type_hint: Option<String>,
+    pub receiver_binding_mutable: Option<bool>,
+    pub receiver_type_spelling: Option<String>,
+    pub receiver_type_span: Option<JsonSourceSpan>,
     pub arguments: Vec<JsonWrittenCallArgument>,
     pub syntax_complete: bool,
     pub preprocessing_uncertain: bool,
@@ -671,27 +700,13 @@ pub struct JsonReviewFinding {
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct JsonSourceSpan {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub start: JsonSourcePosition,
-    pub end: JsonSourcePosition,
-}
-
-#[derive(Debug, Serialize)]
-pub struct JsonSourcePosition {
-    pub line: usize,
-    pub column: usize,
-}
-
 impl AnalysisJsonReport {
-    pub fn from_analysis(analysis: &crate::analysis::RepositoryAnalysis) -> Self {
+    pub fn from_analysis(analysis: &crate::repository_model::RepositoryAnalysis) -> Self {
         Self::from_analysis_with_top(analysis, None)
     }
 
     pub fn from_analysis_with_top(
-        analysis: &crate::analysis::RepositoryAnalysis,
+        analysis: &crate::repository_model::RepositoryAnalysis,
         top: Option<usize>,
     ) -> Self {
         let analyzers = analysis
@@ -762,6 +777,55 @@ impl AnalysisJsonReport {
                             .iter()
                             .map(JsonSymbolDeclaration::from_declaration)
                             .collect(),
+                        declaration_visibility: file
+                            .facts
+                            .declaration_visibility
+                            .iter()
+                            .map(JsonDeclarationVisibility::from_declaration)
+                            .collect(),
+                        generic_declarations: file
+                            .facts
+                            .generic_declarations
+                            .iter()
+                            .map(JsonGenericDeclaration::from_declaration)
+                            .collect(),
+                        callable_member_inventories: file
+                            .facts
+                            .callable_member_inventories
+                            .iter()
+                            .map(|inventory| JsonCallableMemberInventory {
+                                span: JsonSourceSpan::from_span(inventory.span),
+                                names: inventory.names.clone(),
+                            })
+                            .collect(),
+                        type_implementations: file
+                            .facts
+                            .type_implementations
+                            .iter()
+                            .map(|implementation| JsonTypeImplementation {
+                                header_stable: implementation.header_stable,
+                                declared_methods: implementation.declared_methods.clone(),
+                                target: implementation.target.clone(),
+                                interface: implementation.interface.clone(),
+                                parameters: implementation.parameters.clone(),
+                                constraints: implementation.constraints.clone(),
+                                span: JsonSourceSpan::from_span(implementation.span),
+                                complete: implementation.complete,
+                            })
+                            .collect(),
+                        lexical_scopes: file
+                            .facts
+                            .lexical_scopes
+                            .iter()
+                            .copied()
+                            .map(JsonSourceSpan::from_span)
+                            .collect(),
+                        file_attributes: file
+                            .facts
+                            .file_attributes
+                            .iter()
+                            .map(JsonDecorator::from_decorator)
+                            .collect(),
                         dependencies: file
                             .facts
                             .dependencies
@@ -819,8 +883,8 @@ impl AnalysisJsonReport {
                 definition_version: SYNTAX_ANALYSIS_DEFINITION_VERSION,
                 selection: JsonAnalysisSelection {
                     target_kind: match analysis.selection.target_kind {
-                        crate::analysis::AnalysisTargetKind::Directory => "directory",
-                        crate::analysis::AnalysisTargetKind::File => "file",
+                        crate::repository_model::AnalysisTargetKind::Directory => "directory",
+                        crate::repository_model::AnalysisTargetKind::File => "file",
                     },
                     match_patterns: analysis.selection.match_patterns.clone(),
                     files: analysis
@@ -865,7 +929,7 @@ impl AnalysisJsonReport {
 
 impl ReviewJsonReport {
     pub fn from_analysis(
-        analysis: &crate::analysis::RepositoryAnalysis,
+        analysis: &crate::repository_model::RepositoryAnalysis,
         top: Option<usize>,
     ) -> Self {
         let complete_review = JsonReview::from_review(&analysis.review);
@@ -894,7 +958,7 @@ impl ReviewJsonReport {
 
 impl DocumentationJsonReport {
     pub fn from_analysis(
-        analysis: &crate::analysis::RepositoryAnalysis,
+        analysis: &crate::repository_model::RepositoryAnalysis,
         top: Option<usize>,
     ) -> Self {
         let documentation_findings = analysis
@@ -928,8 +992,8 @@ impl DocumentationJsonReport {
                 definition_version: analysis.documentation_coverage.definition_version,
                 selection: JsonAnalysisSelection {
                     target_kind: match analysis.selection.target_kind {
-                        crate::analysis::AnalysisTargetKind::Directory => "directory",
-                        crate::analysis::AnalysisTargetKind::File => "file",
+                        crate::repository_model::AnalysisTargetKind::Directory => "directory",
+                        crate::repository_model::AnalysisTargetKind::File => "file",
                     },
                     match_patterns: analysis.selection.match_patterns.clone(),
                     files: analysis
@@ -955,7 +1019,7 @@ impl DocumentationJsonReport {
 
 impl GateJsonReport {
     pub fn from_analysis(
-        analysis: &crate::analysis::RepositoryAnalysis,
+        analysis: &crate::repository_model::RepositoryAnalysis,
         top: Option<usize>,
     ) -> Self {
         let findings = &analysis.review.findings;
@@ -996,18 +1060,7 @@ impl JsonAnalysisDiagnostic {
             severity: diagnostic.severity.as_str(),
             code: diagnostic.code.clone(),
             message: diagnostic.message.clone(),
-            span: diagnostic.span.map(|span| JsonSourceSpan {
-                start_byte: span.start_byte,
-                end_byte: span.end_byte,
-                start: JsonSourcePosition {
-                    line: span.start.line,
-                    column: span.start.column,
-                },
-                end: JsonSourcePosition {
-                    line: span.end.line,
-                    column: span.end.column,
-                },
-            }),
+            span: diagnostic.span.map(JsonSourceSpan::from_span),
         }
     }
 }
@@ -1099,7 +1152,7 @@ impl JsonExplicitExports {
 
 impl JsonDocumentationCoverage {
     fn from_coverage(
-        coverage: &crate::documentation::DocumentationCoverage,
+        coverage: &crate::documentation_model::DocumentationCoverage,
         top: Option<usize>,
     ) -> Self {
         let mut missing_symbols = coverage
@@ -1123,6 +1176,16 @@ impl JsonDocumentationCoverage {
             skipped_test_files: coverage.skipped_test_files,
             unsupported_selected_files: coverage.unsupported_selected_files,
             counts: JsonDocumentationCounts::from_counts(coverage.counts),
+            by_audience: coverage
+                .by_audience
+                .iter()
+                .map(|(audience, counts)| {
+                    (
+                        audience.as_str().to_owned(),
+                        JsonDocumentationCounts::from_counts(*counts),
+                    )
+                })
+                .collect(),
             by_kind: coverage
                 .by_kind
                 .iter()
@@ -1151,7 +1214,7 @@ impl JsonDocumentationCoverage {
 }
 
 impl JsonDocumentationCounts {
-    fn from_counts(counts: crate::documentation::DocumentationCounts) -> Self {
+    fn from_counts(counts: crate::documentation_model::DocumentationCounts) -> Self {
         Self {
             eligible: counts.eligible,
             documented: counts.documented,
@@ -1164,7 +1227,7 @@ impl JsonDocumentationCounts {
 }
 
 impl JsonDocumentationSymbol {
-    fn from_symbol(symbol: &crate::documentation::DocumentationSymbol) -> Self {
+    fn from_symbol(symbol: &crate::documentation_model::DocumentationSymbol) -> Self {
         Self {
             path: json_path(&symbol.path),
             symbol_id: symbol.symbol_id.clone(),
@@ -1251,7 +1314,7 @@ impl JsonReview {
 }
 
 impl JsonReviewFinding {
-    fn from_finding(finding: &crate::review::ReviewFinding) -> Self {
+    fn from_finding(finding: &crate::review_model::ReviewFinding) -> Self {
         Self {
             rule_id: finding.rule_id.clone(),
             risk: finding.risk.as_str(),
@@ -1374,6 +1437,9 @@ impl JsonCallReference {
             form: call.form.as_str(),
             receiver: call.receiver.clone(),
             receiver_type_hint: call.receiver_type_hint.clone(),
+            receiver_type_span: call.receiver_type_span.map(JsonSourceSpan::from_span),
+            receiver_binding_mutable: call.receiver_binding_mutable,
+            receiver_type_spelling: call.receiver_type_spelling.clone(),
             arguments: call
                 .argument_details
                 .iter()
@@ -1488,23 +1554,6 @@ impl JsonUsingReference {
     }
 }
 
-impl JsonSourceSpan {
-    fn from_span(span: crate::analyzer::SourceSpan) -> Self {
-        Self {
-            start_byte: span.start_byte,
-            end_byte: span.end_byte,
-            start: JsonSourcePosition {
-                line: span.start.line,
-                column: span.start.column,
-            },
-            end: JsonSourcePosition {
-                line: span.end.line,
-                column: span.end.column,
-            },
-        }
-    }
-}
-
 impl InventoryJsonReport {
     pub fn from_inventory(inventory: &RepositoryInventory) -> Self {
         let categories = FileCategory::ALL
@@ -1592,7 +1641,28 @@ impl InventoryJsonReport {
 impl JsonLineCounts {
     fn from_counts(counts: &RepositoryLineCounts) -> Self {
         Self {
-            definition_version: PHYSICAL_LINE_DEFINITION_VERSION,
+            evaluated: counts.evaluated,
+            uncounted_files: counts
+                .uncounted_files
+                .iter()
+                .map(|path| json_path(path))
+                .collect(),
+            aggregation_definition_version: PHYSICAL_LINE_AGGREGATION_VERSION,
+            counter_definitions: counts
+                .counter_definitions
+                .iter()
+                .map(|(language, definition)| {
+                    (
+                        language.as_str().to_owned(),
+                        definition
+                            .as_ref()
+                            .map(|definition| JsonLineCounterDefinition {
+                                id: definition.id.clone(),
+                                version: definition.version.clone(),
+                            }),
+                    )
+                })
+                .collect(),
             total: JsonLineCountValues::from_counts(&counts.total),
             by_language: counts
                 .by_language
@@ -1620,214 +1690,5 @@ impl JsonLineCountValues {
     }
 }
 
-pub(crate) fn json_path(path: &Path) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        percent_encode_path(path.as_os_str().as_bytes())
-    }
-
-    #[cfg(not(unix))]
-    {
-        normalize_relative_path(path)
-    }
-}
-
-#[cfg(unix)]
-fn percent_encode_path(bytes: &[u8]) -> String {
-    let mut output = String::new();
-    let mut index = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'/' {
-            output.push('/');
-            index += 1;
-            continue;
-        }
-
-        if bytes[index] == b'%' || bytes[index] == b'\\' {
-            push_percent_encoded(&mut output, bytes[index]);
-            index += 1;
-            continue;
-        }
-
-        match std::str::from_utf8(&bytes[index..]) {
-            Ok(valid) => {
-                for character in valid.chars() {
-                    if character == '%' || character == '\\' {
-                        push_percent_encoded(&mut output, character as u8);
-                    } else {
-                        output.push(character);
-                    }
-                }
-                break;
-            }
-            Err(error) => {
-                let valid_up_to = error.valid_up_to();
-                if valid_up_to > 0 {
-                    let valid = std::str::from_utf8(&bytes[index..index + valid_up_to])
-                        .expect("UTF-8 prefix should be valid");
-                    for character in valid.chars() {
-                        if character == '%' || character == '\\' {
-                            push_percent_encoded(&mut output, character as u8);
-                        } else {
-                            output.push(character);
-                        }
-                    }
-                    index += valid_up_to;
-                } else {
-                    push_percent_encoded(&mut output, bytes[index]);
-                    index += 1;
-                }
-            }
-        }
-    }
-
-    output
-}
-
-#[cfg(unix)]
-fn push_percent_encoded(output: &mut String, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-    output.push('%');
-    output.push(HEX[(byte >> 4) as usize] as char);
-    output.push(HEX[(byte & 0x0F) as usize] as char);
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-    use std::path::PathBuf;
-
-    use super::json_path;
-
-    #[test]
-    fn json_paths_encode_non_utf8_and_percent_bytes_losslessly() {
-        let path = PathBuf::from(OsString::from_vec(b"dir/mod%\\\xFF.rs".to_vec()));
-
-        assert_eq!(json_path(&path), "dir/mod%25%5C%FF.rs");
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct IgnoredInventory {
-    pub files: Vec<PathBuf>,
-    pub directories: Vec<PathBuf>,
-    pub builtin_directories: Vec<PathBuf>,
-    pub exact: bool,
-}
-
-impl IgnoredInventory {
-    pub fn file_count(&self) -> usize {
-        self.files.len()
-    }
-
-    pub fn directory_count(&self) -> usize {
-        self.directories.len()
-    }
-
-    pub fn builtin_directory_count(&self) -> usize {
-        self.builtin_directories.len()
-    }
-}
-
-#[derive(Debug)]
-pub struct RepositoryInventory {
-    pub inventoried_files: usize,
-    pub files_by_category: BTreeMap<FileCategory, Vec<PathBuf>>,
-    pub files_by_language: BTreeMap<LanguageId, usize>,
-    pub uncategorized_files_by_extension: BTreeMap<ExtensionId, usize>,
-    pub line_counts: RepositoryLineCounts,
-    pub ignored: IgnoredInventory,
-    pub num_included_ignored_files: usize,
-    pub diagnostics: Vec<InventoryDiagnostic>,
-}
-
-impl Default for RepositoryInventory {
-    fn default() -> Self {
-        let files_by_category = FileCategory::ALL
-            .into_iter()
-            .map(|category| (category, Vec::new()))
-            .collect();
-
-        Self {
-            inventoried_files: 0,
-            files_by_category,
-            files_by_language: BTreeMap::new(),
-            uncategorized_files_by_extension: BTreeMap::new(),
-            line_counts: RepositoryLineCounts::default(),
-            ignored: IgnoredInventory::default(),
-            num_included_ignored_files: 0,
-            diagnostics: Vec::new(),
-        }
-    }
-}
-
-impl RepositoryInventory {
-    pub fn category_files(&self, category: FileCategory) -> &[PathBuf] {
-        self.files_by_category
-            .get(&category)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-    }
-
-    pub fn category_count(&self, category: FileCategory) -> usize {
-        self.category_files(category).len()
-    }
-
-    pub fn source_files(&self) -> usize {
-        self.category_count(FileCategory::Source)
-    }
-
-    pub fn uncategorized_files(&self) -> usize {
-        self.category_count(FileCategory::Uncategorized)
-    }
-
-    pub(crate) fn record_category_path(&mut self, category: FileCategory, path: PathBuf) {
-        self.files_by_category
-            .get_mut(&category)
-            .expect("all fixed categories are initialized")
-            .push(path);
-    }
-
-    pub(crate) fn validate_invariants(&self) {
-        debug_assert_eq!(
-            self.inventoried_files,
-            self.files_by_category.values().map(Vec::len).sum::<usize>()
-        );
-        debug_assert_eq!(
-            self.uncategorized_files(),
-            self.uncategorized_files_by_extension
-                .values()
-                .sum::<usize>()
-        );
-        debug_assert_eq!(
-            self.line_counts.total.source
-                + self.line_counts.total.comment
-                + self.line_counts.total.blank,
-            self.line_counts.total.total
-        );
-        debug_assert_eq!(
-            self.line_counts.total.files,
-            self.line_counts
-                .by_language
-                .values()
-                .map(|counts| counts.files)
-                .sum::<usize>()
-        );
-        for counts in self.line_counts.by_language.values() {
-            debug_assert_eq!(counts.source + counts.comment + counts.blank, counts.total);
-        }
-        for paths in self.files_by_category.values() {
-            debug_assert!(paths.windows(2).all(|pair| pair[0] <= pair[1]));
-            debug_assert!(paths.iter().all(|path| !path.is_absolute()));
-        }
-    }
-}
-
-pub(crate) fn normalize_relative_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
+pub use crate::inventory_model::*;
+pub(crate) use crate::paths::json_path;

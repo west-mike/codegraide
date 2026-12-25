@@ -51,9 +51,9 @@ fn applies_embedded_categories_and_keeps_paths_relative_and_sorted() {
 
     assert_eq!(inventory.inventoried_files, 7);
     assert_eq!(inventory.source_files(), 2);
-    assert_eq!(inventory.line_counts.total.files, 2);
-    assert_eq!(inventory.line_counts.total.total, 2);
-    assert_eq!(inventory.line_counts.total.source, 2);
+    assert_eq!(inventory.line_counts.total.files, 0);
+    assert_eq!(inventory.line_counts.total.total, 0);
+    assert_eq!(inventory.line_counts.total.source, 0);
     assert_eq!(inventory.line_counts.total.comment, 0);
     assert_eq!(inventory.line_counts.total.blank, 0);
     assert_eq!(inventory.category_count(FileCategory::Documentation), 1);
@@ -792,4 +792,157 @@ fn reports_unreadable_directories_when_permissions_can_be_enforced() {
 
     let error = result.expect_err("unreadable directories should fail inventory");
     assert!(error.to_string().contains("repository discovery failed"));
+}
+
+#[test]
+fn explicit_custom_counters_aggregate_without_builtin_syntax_or_analyzers() {
+    use codegraide_core::{LineCounterRegistry, LineKind, count_physical_lines};
+    let repository = tempdir().unwrap();
+    fs::write(repository.path().join("one.odd"), "opaque\n\n").unwrap();
+    fs::write(repository.path().join("two.rs"), "also opaque\n").unwrap();
+    fs::write(repository.path().join("unregistered.py"), "not counted\n").unwrap();
+    let mut counters = LineCounterRegistry::default();
+    counters.set_counter(LanguageId::new("custom"), |bytes| {
+        count_physical_lines(bytes, |line| {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                LineKind::Blank
+            } else {
+                LineKind::Comment
+            }
+        })
+    });
+    counters
+        .set_extension("odd", LanguageId::new("custom"))
+        .unwrap();
+    counters
+        .set_extension("rs", LanguageId::new("custom"))
+        .unwrap();
+    let result = inventory_repository_with_options(
+        repository.path(),
+        &InventoryOptions {
+            line_counters: counters,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.inventoried_files, 3);
+    assert!(result.line_counts.evaluated);
+    assert_eq!(
+        result.line_counts.uncounted_files,
+        [PathBuf::from("unregistered.py")]
+    );
+    assert_eq!(result.line_counts.by_language.len(), 1);
+    let counts = result.line_counts.by_language[&LanguageId::new("custom")];
+    assert_eq!(counts, result.line_counts.total);
+    assert_eq!(
+        (
+            counts.files,
+            counts.total,
+            counts.source,
+            counts.comment,
+            counts.blank
+        ),
+        (2, 3, 0, 2, 1)
+    );
+}
+
+#[test]
+fn inconsistent_counter_output_is_an_actionable_error() {
+    use codegraide_core::{LineCounterRegistry, LineCounts};
+    let repository = tempdir().unwrap();
+    fs::write(repository.path().join("one.rs"), "one\n").unwrap();
+    let mut counters = LineCounterRegistry::default();
+    counters.set_counter(LanguageId::new("rust"), |_| LineCounts::default());
+    let error = inventory_repository_with_options(
+        repository.path(),
+        &InventoryOptions {
+            line_counters: counters,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("line counter for rust returned inconsistent counts for one.rs")
+    );
+}
+
+#[test]
+fn line_coverage_distinguishes_not_evaluated_empty_and_unregistered() {
+    assert!(!codegraide_core::RepositoryLineCounts::default().evaluated);
+    let repository = tempdir().unwrap();
+    let empty = inventory_repository(repository.path()).unwrap();
+    assert!(empty.line_counts.evaluated);
+    assert!(empty.line_counts.uncounted_files.is_empty());
+    fs::write(repository.path().join("z.rs"), "fn main() {}\n").unwrap();
+    fs::write(repository.path().join("a.unknown"), "opaque\n").unwrap();
+    let unregistered = inventory_repository(repository.path()).unwrap();
+    assert!(unregistered.line_counts.evaluated);
+    assert_eq!(unregistered.line_counts.total.files, 0);
+    assert_eq!(
+        unregistered.line_counts.uncounted_files,
+        [PathBuf::from("a.unknown"), PathBuf::from("z.rs")]
+    );
+}
+
+#[test]
+fn counter_replacement_replaces_definition_and_unknown_is_explicit() {
+    use codegraide_core::{
+        InventoryJsonReport, LineCounterDefinition, LineCounterRegistry, LineKind,
+        count_physical_lines,
+    };
+    let repository = tempdir().unwrap();
+    fs::write(repository.path().join("sample.rs"), "one\n").unwrap();
+    let language = LanguageId::new("custom");
+    let mut counters = LineCounterRegistry::default();
+    counters.set_defined_counter(
+        language.clone(),
+        |bytes| count_physical_lines(bytes, |_| LineKind::Comment),
+        LineCounterDefinition {
+            id: "first".into(),
+            version: "1".into(),
+        },
+    );
+    counters.set_extension("rs", language.clone()).unwrap();
+    for definition in [Some("second"), None] {
+        if let Some(id) = definition {
+            counters.set_defined_counter(
+                language.clone(),
+                |bytes| count_physical_lines(bytes, |_| LineKind::Source),
+                LineCounterDefinition {
+                    id: id.into(),
+                    version: "2".into(),
+                },
+            );
+        } else {
+            counters.set_counter(language.clone(), |bytes| {
+                count_physical_lines(bytes, |_| LineKind::Blank)
+            });
+        }
+        let inventory = inventory_repository_with_options(
+            repository.path(),
+            &InventoryOptions {
+                line_counters: counters.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(inventory.line_counts.counter_definitions.len(), 1);
+        let actual = inventory.line_counts.counter_definitions[&language].as_ref();
+        assert_eq!(actual.map(|value| value.id.as_str()), definition);
+        let json = serde_json::to_value(InventoryJsonReport::from_inventory(&inventory)).unwrap();
+        let provenance = &json["inventory"]["line_counts"]["counter_definitions"];
+        assert!(provenance.get("custom").is_some());
+        if definition.is_some() {
+            assert_eq!(inventory.line_counts.total.source, 1);
+            assert_eq!(
+                provenance["custom"],
+                serde_json::json!({"id":"second", "version":"2"})
+            );
+        } else {
+            assert_eq!(inventory.line_counts.total.blank, 1);
+            assert!(provenance["custom"].is_null());
+        }
+    }
 }
