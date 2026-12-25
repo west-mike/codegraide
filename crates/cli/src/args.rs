@@ -106,7 +106,7 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with = "documentation_review_below")]
         no_documentation_coverage: bool,
 
-        /// Include conventional Python test files in documentation coverage
+        /// Include Python and Rust test files in documentation coverage
         #[arg(long, conflicts_with = "no_documentation_coverage")]
         include_tests: bool,
 
@@ -130,7 +130,7 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value_t = AnalyzeOutputFormat::Terminal)]
         format: AnalyzeOutputFormat,
     },
-    /// Report Python module, class, function, and method docstring coverage
+    /// Report documentation coverage for Python and Rust
     #[command(after_help = "Use --help for examples and configuration details.", after_long_help = concat!(include_str!("help/comments.txt"), include_str!("help/policy.txt")))]
     Comments {
         /// File or directory to analyze
@@ -153,7 +153,7 @@ pub(crate) enum Command {
         #[arg(long, value_name = "PERCENT", value_parser = parse_percentage)]
         documentation_review_below: Option<u8>,
 
-        /// Include conventional Python test files in documentation coverage
+        /// Include Python and Rust test files in documentation coverage
         #[arg(long)]
         include_tests: bool,
 
@@ -279,7 +279,7 @@ pub(crate) enum Command {
         #[arg(long)]
         open: bool,
     },
-    /// Explore Python or C++ symbols and conservative written-call targets
+    /// Explore symbols and calls in Python, C++ and Rust
     #[command(after_help = "Use --help for examples and configuration details.", after_long_help = include_str!("help/calls.txt"))]
     Calls {
         /// Project directory to analyze
@@ -294,7 +294,7 @@ pub(crate) enum Command {
         #[arg(long, value_name = "FILE")]
         compile_commands: Option<PathBuf>,
 
-        /// C++ architectural-group definition file
+        /// Architectural groups for the selected call language
         #[arg(long, value_name = "FILE")]
         architecture: Option<PathBuf>,
 
