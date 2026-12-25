@@ -184,6 +184,8 @@ name = "codegraide-analyzer-rust"
 version = "0.1.0"
 dependencies = [
  "codegraide-core",
+ "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "toml",
  "tree-sitter",

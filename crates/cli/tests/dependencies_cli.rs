@@ -647,6 +647,19 @@ fn cpp_compilation_database_preserves_context_dependent_targets_without_executio
     let graph = language_graph(&report, "cpp");
     assert_eq!(graph["coverage"]["exact_references"], 1);
     assert_eq!(graph["coverage"]["context_dependent_references"], 1);
+    let candidates = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["kind"] == "context-dependent")
+        .flat_map(|node| node["candidates"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    assert!(!candidates.is_empty());
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate["kind"] == "local-file")
+    );
     assert!(
         graph["relations"]
             .as_array()

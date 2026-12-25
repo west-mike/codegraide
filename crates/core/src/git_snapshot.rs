@@ -154,113 +154,14 @@ impl GitRepository {
     ) -> Result<GitSnapshot> {
         let commit = self.resolve(commit)?;
         let tree = self.git(&["ls-tree", "-rzl", "--full-tree", &commit])?;
-        let mut result = GitSnapshot {
-            commit,
-            files: BTreeMap::new(),
-            excluded: Vec::new(),
-            entries: BTreeMap::new(),
-        };
-        let mut total = 0usize;
-        let mut selected = Vec::new();
-        for (index, entry) in tree
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .enumerate()
-        {
-            if index >= self.limits.entries {
-                return Err(SnapshotError::Limit {
-                    resource: "tree entries",
-                    limit: self.limits.entries,
-                });
-            }
-            let (mode, object, path) = tree_entry(entry)?;
-            result
-                .entries
-                .insert(path.into(), (mode.into(), object.into()));
-            if !matches!(mode, "100644" | "100755") {
-                result
-                    .excluded
-                    .push((path.into(), "non-regular-file".into()));
-                continue;
-            }
-            if !include(Path::new(path)) {
-                result
-                    .excluded
-                    .push((path.into(), "unsupported-file".into()));
-                continue;
-            }
-            let size = utf8(entry)?
-                .split_once('\t')
-                .and_then(|(meta, _)| meta.split_whitespace().nth(3))
-                .and_then(|size| size.parse::<usize>().ok())
-                .ok_or_else(|| SnapshotError::Invalid("invalid Git tree size".into()))?;
-            total = total.checked_add(size).ok_or(SnapshotError::Limit {
-                resource: "--max-input-bytes",
-                limit: max_bytes,
-            })?;
-            if total > max_bytes {
-                return Err(SnapshotError::Limit {
-                    resource: "--max-input-bytes",
-                    limit: max_bytes,
-                });
-            }
-            selected.push((path, object, size));
+        let plan = SnapshotPlan::select(commit, &tree, self.limits.entries, max_bytes, include)?;
+        if plan.selected.is_empty() {
+            return Ok(plan.snapshot);
         }
-        if !selected.is_empty() {
-            use std::io::{Seek, SeekFrom, Write};
-            let input_error = |source| SnapshotError::Io {
-                operation: "prepare Git batch input".into(),
-                source,
-            };
-            let mut input = tempfile::tempfile().map_err(input_error)?;
-            for (_, object, _) in &selected {
-                writeln!(input, "{object}").map_err(input_error)?;
-            }
-            input.seek(SeekFrom::Start(0)).map_err(input_error)?;
-            let bound = total
-                .checked_add(selected.len().saturating_mul(128))
-                .ok_or(SnapshotError::Limit {
-                    resource: "--max-input-bytes",
-                    limit: max_bytes,
-                })?;
-            let bytes = self.command(&["cat-file", "--batch"], Some(input), bound)?;
-            let mut remaining = bytes.as_slice();
-            for (path, object, size) in selected {
-                let newline = remaining
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .ok_or_else(|| SnapshotError::Invalid("missing Git batch header".into()))?;
-                if utf8(&remaining[..newline])? != format!("{object} blob {size}") {
-                    return Err(SnapshotError::Invalid("Git batch object mismatch".into()));
-                }
-                remaining = &remaining[newline + 1..];
-                let body = remaining
-                    .get(..size)
-                    .ok_or_else(|| SnapshotError::Invalid("truncated Git batch blob".into()))?;
-                match std::str::from_utf8(body) {
-                    Ok(source) if !source.contains('\0') => {
-                        result.files.insert(
-                            path.into(),
-                            SnapshotFile {
-                                object: object.into(),
-                                source: source.into(),
-                            },
-                        );
-                    }
-                    _ => result
-                        .excluded
-                        .push((path.into(), "non-utf8-or-binary".into())),
-                }
-                if remaining.get(size) != Some(&b'\n') {
-                    return Err(SnapshotError::Invalid("invalid Git batch delimiter".into()));
-                }
-                remaining = &remaining[size + 1..];
-            }
-            if !remaining.is_empty() {
-                return Err(SnapshotError::Invalid("unexpected Git batch output".into()));
-            }
-        }
-        Ok(result)
+        let input = batch_input(&plan.selected)?;
+        let bound = plan.response_bound(max_bytes)?;
+        let bytes = self.command(&["cat-file", "--batch"], Some(input), bound)?;
+        plan.decode(&bytes)
     }
     pub fn renames(&self, base: &str, head: &str) -> Result<BTreeMap<PathBuf, PathBuf>> {
         let bytes = self.git(&[
@@ -333,6 +234,147 @@ impl GitRepository {
         }
         Ok((r, source))
     }
+}
+
+/// A selection borrows tree metadata until its batch response has been decoded.
+/// It owns the report under construction, so partial results cannot escape errors.
+struct SnapshotPlan<'a> {
+    snapshot: GitSnapshot,
+    selected: Vec<SelectedBlob<'a>>,
+    total: usize,
+}
+struct SelectedBlob<'a> {
+    path: &'a str,
+    object: &'a str,
+    size: usize,
+}
+impl<'a> SnapshotPlan<'a> {
+    fn select(
+        commit: String,
+        tree: &'a [u8],
+        max_entries: usize,
+        max_bytes: usize,
+        include: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        let mut snapshot = GitSnapshot {
+            commit,
+            files: BTreeMap::new(),
+            excluded: Vec::new(),
+            entries: BTreeMap::new(),
+        };
+        let mut total = 0usize;
+        let mut selected = Vec::new();
+        for (index, entry) in tree
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            if index >= max_entries {
+                return Err(SnapshotError::Limit {
+                    resource: "tree entries",
+                    limit: max_entries,
+                });
+            }
+            let (mode, object, path) = tree_entry(entry)?;
+            snapshot
+                .entries
+                .insert(path.into(), (mode.into(), object.into()));
+            if !matches!(mode, "100644" | "100755") {
+                snapshot
+                    .excluded
+                    .push((path.into(), "non-regular-file".into()));
+                continue;
+            }
+            if !include(Path::new(path)) {
+                snapshot
+                    .excluded
+                    .push((path.into(), "unsupported-file".into()));
+                continue;
+            }
+            let size = utf8(entry)?
+                .split_once('\t')
+                .and_then(|(meta, _)| meta.split_whitespace().nth(3))
+                .and_then(|size| size.parse::<usize>().ok())
+                .ok_or_else(|| SnapshotError::Invalid("invalid Git tree size".into()))?;
+            total = total.checked_add(size).ok_or(SnapshotError::Limit {
+                resource: "--max-input-bytes",
+                limit: max_bytes,
+            })?;
+            if total > max_bytes {
+                return Err(SnapshotError::Limit {
+                    resource: "--max-input-bytes",
+                    limit: max_bytes,
+                });
+            }
+            selected.push(SelectedBlob { path, object, size });
+        }
+        Ok(Self {
+            snapshot,
+            selected,
+            total,
+        })
+    }
+    fn response_bound(&self, max_bytes: usize) -> Result<usize> {
+        self.total
+            .checked_add(self.selected.len().saturating_mul(128))
+            .ok_or(SnapshotError::Limit {
+                resource: "--max-input-bytes",
+                limit: max_bytes,
+            })
+    }
+    fn decode(mut self, bytes: &[u8]) -> Result<GitSnapshot> {
+        let mut remaining = bytes;
+        for SelectedBlob { path, object, size } in self.selected {
+            let newline = remaining
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or_else(|| SnapshotError::Invalid("missing Git batch header".into()))?;
+            if utf8(&remaining[..newline])? != format!("{object} blob {size}") {
+                return Err(SnapshotError::Invalid("Git batch object mismatch".into()));
+            }
+            remaining = &remaining[newline + 1..];
+            let body = remaining
+                .get(..size)
+                .ok_or_else(|| SnapshotError::Invalid("truncated Git batch blob".into()))?;
+            match std::str::from_utf8(body) {
+                Ok(source) if !source.contains('\0') => {
+                    self.snapshot.files.insert(
+                        path.into(),
+                        SnapshotFile {
+                            object: object.into(),
+                            source: source.into(),
+                        },
+                    );
+                }
+                _ => self
+                    .snapshot
+                    .excluded
+                    .push((path.into(), "non-utf8-or-binary".into())),
+            }
+            if remaining.get(size) != Some(&b'\n') {
+                return Err(SnapshotError::Invalid("invalid Git batch delimiter".into()));
+            }
+            remaining = &remaining[size + 1..];
+        }
+        if !remaining.is_empty() {
+            return Err(SnapshotError::Invalid("unexpected Git batch output".into()));
+        }
+        Ok(self.snapshot)
+    }
+}
+
+fn batch_input(selected: &[SelectedBlob<'_>]) -> Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom, Write};
+    let input_error = |source| SnapshotError::Io {
+        operation: "prepare Git batch input".into(),
+        source,
+    };
+    let mut input = tempfile::tempfile().map_err(input_error)?;
+    for blob in selected {
+        writeln!(input, "{}", blob.object).map_err(input_error)?;
+    }
+    input.seek(SeekFrom::Start(0)).map_err(input_error)?;
+    Ok(input)
 }
 fn utf8(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| SnapshotError::Invalid("Git paths must be UTF-8".into()))
@@ -415,5 +457,67 @@ impl SourceReference {
             return Err(SnapshotError::Invalid("reference range is reversed".into()));
         }
         Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TREE: &[u8] = b"100644 blob abc 2\ta.rs\0";
+
+    #[test]
+    fn batch_protocol_rejects_mismatches_truncation_and_surplus() {
+        for (bytes, message) in [
+            (b"".as_slice(), "missing Git batch header"),
+            (b"def blob 2\nok\n", "Git batch object mismatch"),
+            (b"abc blob 3\nok\n", "Git batch object mismatch"),
+            (b"abc blob 2\nx", "truncated Git batch blob"),
+            (b"abc blob 2\nok!", "invalid Git batch delimiter"),
+            (b"abc blob 2\nok\nextra", "unexpected Git batch output"),
+        ] {
+            let plan = SnapshotPlan::select("commit".into(), TREE, 1, 2, |_| true).unwrap();
+            assert!(
+                matches!(plan.decode(bytes), Err(SnapshotError::Invalid(error)) if error == message)
+            );
+        }
+    }
+
+    #[test]
+    fn selection_retains_exclusions_and_bounds_only_selected_blobs() {
+        let tree = b"120000 blob link 100\tlink.rs\0\
+                     100644 blob skipped 100\tnotes.txt\0\
+                     100755 blob abc 2\ta.rs\0";
+        let plan = SnapshotPlan::select("commit".into(), tree, 3, 2, |path| {
+            path.extension().is_some_and(|extension| extension == "rs")
+        })
+        .unwrap();
+        assert_eq!(plan.response_bound(2).unwrap(), 130);
+        let snapshot = plan.decode(b"abc blob 2\nok\n").unwrap();
+        assert_eq!(snapshot.entries.len(), 3);
+        assert_eq!(snapshot.files[Path::new("a.rs")].source, "ok");
+        assert_eq!(
+            snapshot.excluded,
+            vec![
+                ("link.rs".into(), "non-regular-file".into()),
+                ("notes.txt".into(), "unsupported-file".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_exclusion_does_not_desynchronize_the_next_blob() {
+        let tree = b"100644 blob binary 2\ta.rs\0\
+                     100644 blob empty 0\tb.rs\0";
+        let plan = SnapshotPlan::select("commit".into(), tree, 2, 2, |_| true).unwrap();
+        let snapshot = plan
+            .decode(b"binary blob 2\n\xff\0\nempty blob 0\n\n")
+            .unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        assert!(snapshot.files[Path::new("b.rs")].source.is_empty());
+        assert_eq!(
+            snapshot.excluded,
+            vec![("a.rs".into(), "non-utf8-or-binary".into())]
+        );
     }
 }

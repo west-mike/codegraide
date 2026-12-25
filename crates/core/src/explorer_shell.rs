@@ -7,6 +7,14 @@ pub(crate) enum ExplorerView {
 }
 
 pub(crate) fn render(view: ExplorerView, data: &str) -> String {
+    render_with_adapters(view, data, "")
+}
+
+pub(crate) fn render_with_adapters(
+    view: ExplorerView,
+    data: &str,
+    trusted_adapters: &str,
+) -> String {
     let calls = matches!(view, ExplorerView::Calls);
     let (style, navigator, canvas, details, script) = if calls {
         (
@@ -84,10 +92,11 @@ pub(crate) fn render(view: ExplorerView, data: &str) -> String {
     page = page.replace(
         "__SHARED_SCRIPT__",
         &format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             include_str!("explorer_interactions.js"),
             include_str!("explorer_runtime.js"),
-            include_str!("explorer_languages.js")
+            include_str!("explorer_languages.js"),
+            trusted_adapters
         ),
     );
     page.replace("__CODEGRAIDE_GRAPH_DATA__", data)
@@ -110,6 +119,18 @@ mod tests {
             assert!(!html.contains("<script src="));
             assert!(!html.contains("fetch("));
         }
+    }
+
+    #[test]
+    fn adapters_are_explicit_and_run_before_the_viewer() {
+        let adapter = "/* application adapter */";
+        let html = render_with_adapters(ExplorerView::Calls, "{}", adapter);
+        assert!(html.find("const ExplorerLanguages").unwrap() < html.find(adapter).unwrap());
+        assert!(html.find(adapter).unwrap() < html.find("ExplorerLanguages.isSupport").unwrap());
+        let bare = render(ExplorerView::Calls, "{}");
+        assert!(!bare.contains("cppKeywords"));
+        assert!(!bare.contains("scanRust"));
+        assert!(!bare.contains(adapter));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::report::LanguageId;
+use crate::source_model::LanguageId;
+pub use crate::source_model::{SourcePosition, SourceSpan};
 
 #[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub enum AnalysisLevel {
@@ -95,7 +95,7 @@ pub struct MeasurementDescriptor {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AnalyzerDescriptor {
-    pub documentation: Option<crate::DocumentationDefinition>,
+    pub documentation: Option<DocumentationDefinition>,
     pub id: String,
     pub language: LanguageId,
     pub version: String,
@@ -128,21 +128,8 @@ impl DiagnosticSeverity {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SourcePosition {
-    pub line: usize,
-    pub column: usize,
-}
-
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SourceSpan {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub start: SourcePosition,
-    pub end: SourcePosition,
-}
-
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
+/// Identity local to one analyzed file. It is not a repository policy identity.
 pub struct SymbolId(String);
 
 impl SymbolId {
@@ -162,6 +149,7 @@ pub enum SymbolKind {
     Class,
     Struct,
     Enum,
+    EnumVariant,
     Trait,
     Union,
     TypeAlias,
@@ -171,6 +159,10 @@ pub enum SymbolKind {
 }
 
 impl SymbolKind {
+    pub fn is_callable(self) -> bool {
+        matches!(self, Self::Function | Self::Method | Self::Lambda)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Module => "module",
@@ -178,6 +170,7 @@ impl SymbolKind {
             Self::Class => "class",
             Self::Struct => "struct",
             Self::Enum => "enum",
+            Self::EnumVariant => "enum-variant",
             Self::Trait => "trait",
             Self::Union => "union",
             Self::TypeAlias => "type-alias",
@@ -686,6 +679,14 @@ pub struct CallReference {
     pub form: CallForm,
     pub receiver: Option<String>,
     pub receiver_type_hint: Option<String>,
+    /// Written mutability of the receiver's simple binding; None means unavailable.
+    /// This is not proof that a mutable borrow is legal at the call site.
+    pub receiver_binding_mutable: Option<bool>,
+    /// Written or constructor-derived type spelling, retaining reference layers.
+    /// None means the analyzer has not supplied this evidence.
+    pub receiver_type_spelling: Option<String>,
+    /// Source of written receiver type evidence (annotation or constructor), in this call's file.
+    pub receiver_type_span: Option<SourceSpan>,
     pub span: SourceSpan,
     pub syntax_complete: bool,
     pub preprocessing_uncertain: bool,
@@ -804,9 +805,107 @@ pub struct Symbol {
     pub measurements: Vec<Measurement>,
 }
 
+/// The semantic category of a written generic parameter, not a grammar node kind.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum GenericParameterKind {
+    Type,
+    Value,
+    Lifetime,
+    Unknown,
+}
+
+impl GenericParameterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Value => "value",
+            Self::Lifetime => "lifetime",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Written parameter evidence; bounds and defaults are not evaluated types.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct GenericParameter {
+    pub kind: GenericParameterKind,
+    pub name: String,
+    pub spelling: String,
+    pub type_spelling: Option<String>,
+    pub bounds: Option<String>,
+    pub default: Option<String>,
+    pub span: SourceSpan,
+}
+
+/// Ordered generic parameters belonging to the declaration at this exact span.
+/// An absent record means unavailable evidence, not a nongeneric declaration.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct GenericDeclaration {
+    pub parameters: Vec<GenericParameter>,
+    pub constraints: Option<String>,
+    pub span: SourceSpan,
+    pub complete: bool,
+}
+
+/// Written access policy, not effective visibility through enclosing declarations.
+/// Language analyzers interpret inherited access and restriction spellings.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum WrittenVisibility {
+    Public,
+    Restricted(String),
+    Inherited,
+    Unknown,
+}
+
+/// Access evidence for the declaration occupying this exact source span.
+/// Absence means unavailable evidence. Conditional/recovered records are incomplete.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DeclarationVisibility {
+    pub visibility: WrittenVisibility,
+    pub span: SourceSpan,
+    pub complete: bool,
+}
+
+/// Written callable member names for an exact declaration span.
+/// None means enumeration is unavailable; Some(empty) proves an empty inventory.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CallableMemberInventory {
+    pub span: SourceSpan,
+    pub names: Option<Vec<String>>,
+}
+
+/// Written implementation of a type, optionally through an interface.
+/// Parameter and constraint spellings preserve evidence, not checked applicability.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TypeImplementation {
+    /// Whether the analyzer established that the written target, interface and
+    /// generic header remain unchanged whenever this implementation is present.
+    /// Independent of conditional presence and complete member enumeration.
+    /// None means no evidence; Some(false) records uncertainty or transformation.
+    pub header_stable: Option<bool>,
+    /// Complete written method inventory. None means enumeration is unavailable;
+    /// Some(empty) proves no methods are written in this implementation.
+    pub declared_methods: Option<Vec<String>>,
+    pub target: String,
+    pub interface: Option<String>,
+    pub parameters: Vec<String>,
+    pub constraints: Option<String>,
+    pub span: SourceSpan,
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
+/// Owned normalized evidence. Grammar nodes and parser lifetimes never escape here.
 pub struct AnalysisFacts {
-    pub documentation_eligibility: Option<crate::DocumentationEligibility>,
+    pub callable_member_inventories: Vec<CallableMemberInventory>,
+    /// Attributes applying to the source file's scope, preserved as written evidence.
+    pub file_attributes: Vec<Decorator>,
+    /// Lexical visibility regions, using source byte spans rather than parser nodes.
+    pub lexical_scopes: Vec<SourceSpan>,
+    pub type_implementations: Vec<TypeImplementation>,
+    pub generic_declarations: Vec<GenericDeclaration>,
+    pub declaration_visibility: Vec<DeclarationVisibility>,
+    pub documentation_eligibility: Option<DocumentationEligibility>,
     pub call_flows: std::collections::BTreeMap<SymbolId, crate::CallFlow>,
     pub symbols: Vec<Symbol>,
     pub declarations: Vec<SymbolDeclaration>,
@@ -852,85 +951,17 @@ pub struct FileAnalysis {
     pub facts: AnalysisFacts,
 }
 
+/// Converts one borrowed source input into owned, parser-independent facts.
+/// `&mut self` lets implementations reuse parser state; returned facts must not
+/// borrow the input or parser. Capabilities and unavailable evidence stay explicit.
 pub trait LanguageAnalyzer {
     fn descriptor(&self) -> &AnalyzerDescriptor;
 
     fn analyze(&mut self, input: AnalysisInput<'_>) -> FileAnalysis;
-}
 
-pub struct AnalyzerRegistry {
-    analyzers: BTreeMap<LanguageId, Box<dyn LanguageAnalyzer>>,
-}
-
-impl AnalyzerRegistry {
-    pub fn new() -> Self {
-        Self {
-            analyzers: BTreeMap::new(),
-        }
-    }
-
-    pub fn register(
-        &mut self,
-        analyzer: Box<dyn LanguageAnalyzer>,
-    ) -> Result<(), AnalyzerRegistryError> {
-        let language = analyzer.descriptor().language.clone();
-        if self.analyzers.contains_key(&language) {
-            return Err(AnalyzerRegistryError::DuplicateLanguage(language));
-        }
-
-        self.analyzers.insert(language, analyzer);
-        Ok(())
-    }
-
-    pub fn analyzer_for(&self, language: &LanguageId) -> bool {
-        self.analyzers.contains_key(language)
-    }
-
-    pub fn descriptor_for(&self, language: &LanguageId) -> Option<&AnalyzerDescriptor> {
-        self.analyzers
-            .get(language)
-            .map(|analyzer| analyzer.descriptor())
-    }
-
-    pub fn analyze(
-        &mut self,
-        language: &LanguageId,
-        input: AnalysisInput<'_>,
-    ) -> Option<FileAnalysis> {
-        self.analyzers
-            .get_mut(language)
-            .map(|analyzer| analyzer.analyze(input))
-    }
-
-    pub fn descriptors(&self) -> impl Iterator<Item = &AnalyzerDescriptor> {
-        self.analyzers
-            .values()
-            .map(|analyzer| analyzer.descriptor())
-    }
-}
-
-impl Default for AnalyzerRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum AnalyzerRegistryError {
-    DuplicateLanguage(LanguageId),
-}
-
-impl fmt::Display for AnalyzerRegistryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateLanguage(language) => {
-                write!(
-                    formatter,
-                    "analyzer already registered for {}",
-                    language.as_str()
-                )
-            }
-        }
+    /// Optional language-owned diagnostics about a completed file population.
+    fn repository_diagnostics(&self, _files: &[FileAnalysis]) -> Vec<AnalysisDiagnostic> {
+        Vec::new()
     }
 }
 
@@ -967,11 +998,43 @@ pub struct ExplicitExports {
     pub reason: Option<String>,
 }
 
-impl std::error::Error for AnalyzerRegistryError {}
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DocumentationDefinition {
+    pub metric_id: &'static str,
+    pub version: &'static str,
+    pub display_name: &'static str,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct DocumentationEligibility {
+    pub audiences: BTreeMap<SymbolId, DocumentationAudience>,
+    pub is_test: bool,
+    pub symbols: BTreeSet<SymbolId>,
+}
+
+/// Written interface intent, supplied by each analyzer; not effective export visibility.
+#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum DocumentationAudience {
+    Public,
+    Internal,
+    Test,
+    Unclassified,
+}
+impl DocumentationAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "written-public",
+            Self::Internal => "internal",
+            Self::Test => "test",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer_registry::AnalyzerRegistry;
 
     struct StubAnalyzer {
         descriptor: AnalyzerDescriptor,
@@ -1007,6 +1070,38 @@ mod tests {
                 limitations: Vec::new(),
             },
         })
+    }
+
+    #[test]
+    fn registered_custom_language_runs_without_builtin_recognition() {
+        let mut registry = AnalyzerRegistry::new();
+        registry.register(stub("custom")).unwrap();
+        registry
+            .register_extension("custom", LanguageId::new("custom"))
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("module.custom"), "anything").unwrap();
+        let result = crate::analyze_repository(
+            &crate::AnalysisOptions {
+                target: directory.path().into(),
+                documentation_coverage: false,
+                ..Default::default()
+            },
+            &mut registry,
+        )
+        .unwrap();
+        assert_eq!(result.analyzers[0].files.len(), 1);
+        assert_eq!(result.review.coverage.selected_language_files, 1);
+        assert_eq!(result.review.coverage.unsupported_selected_files, 0);
+        assert_eq!(
+            result.review.status,
+            crate::ReviewStatus::HumanReviewRequired
+        );
+        assert!(
+            registry
+                .register_extension("custom", LanguageId::new("custom"))
+                .is_err()
+        );
     }
 
     #[test]

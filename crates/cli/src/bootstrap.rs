@@ -170,6 +170,75 @@ pub(crate) fn resolve_snapshot(
     Ok(result)
 }
 
+pub(crate) fn build_dependency_registry(
+    python: Option<&std::path::Path>,
+    venv: Option<&std::path::Path>,
+    compile_commands: Option<&std::path::Path>,
+) -> Result<
+    codegraide_core::DependencyResolverRegistry,
+    codegraide_core::DependencyResolverRegistryError,
+> {
+    use codegraide_analyzer_cpp::{CppDependencyResolver, CppResolutionOptions};
+    use codegraide_analyzer_python::{
+        PythonDependencyResolver, PythonEnvironmentSelection, PythonResolutionOptions,
+    };
+    let environment = python
+        .map(|path| PythonEnvironmentSelection::Interpreter(path.into()))
+        .or_else(|| venv.map(|path| PythonEnvironmentSelection::VirtualEnvironment(path.into())));
+    let mut registry = codegraide_core::DependencyResolverRegistry::new();
+    registry.register(Box::new(
+        codegraide_analyzer_rust::RustDependencyResolver::new(),
+    ))?;
+    registry.register(Box::new(CppDependencyResolver::new(CppResolutionOptions {
+        compilation_database: compile_commands.map(std::path::Path::to_path_buf),
+    })))?;
+    registry.register(Box::new(PythonDependencyResolver::new(
+        PythonResolutionOptions { environment },
+    )))?;
+    Ok(registry)
+}
+
+/// Standalone counters need no grammar initialization or analysis features.
+pub(crate) fn builtin_line_counters() -> codegraide_core::LineCounterRegistry {
+    let mut counters = codegraide_core::LineCounterRegistry::default();
+    for (language, count, id, version) in [
+        (
+            "python",
+            codegraide_analyzer_python::count_lines as codegraide_core::FileLineCounter,
+            codegraide_analyzer_python::LINE_COUNTER_ID,
+            codegraide_analyzer_python::LINE_COUNTER_VERSION,
+        ),
+        (
+            "rust",
+            codegraide_analyzer_rust::count_lines,
+            codegraide_analyzer_rust::LINE_COUNTER_ID,
+            codegraide_analyzer_rust::LINE_COUNTER_VERSION,
+        ),
+        (
+            "cpp",
+            codegraide_analyzer_cpp::count_lines,
+            codegraide_analyzer_cpp::LINE_COUNTER_ID,
+            codegraide_analyzer_cpp::LINE_COUNTER_VERSION,
+        ),
+        (
+            "c",
+            codegraide_analyzer_cpp::count_c_lines,
+            codegraide_analyzer_cpp::C_LINE_COUNTER_ID,
+            codegraide_analyzer_cpp::C_LINE_COUNTER_VERSION,
+        ),
+    ] {
+        counters.set_defined_counter(
+            codegraide_core::LanguageId::new(language),
+            count,
+            codegraide_core::LineCounterDefinition {
+                id: id.into(),
+                version: version.into(),
+            },
+        );
+    }
+    counters
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,28 +5,63 @@
     "categories": {
       "source": {
         "include_extensions": [
+          "bash",
           "c",
           "cc",
-          "cpp",
-          "cxx",
-          "cppm",
-          "ixx",
-          "mpp",
           "ccm",
+          "cjs",
+          "cpp",
+          "cppm",
+          "cs",
+          "css",
+          "cts",
+          "cxx",
           "cxxm",
+          "go",
           "h",
           "hh",
           "hpp",
+          "htm",
+          "html",
           "hxx",
           "inl",
           "ipp",
+          "ixx",
+          "java",
+          "js",
+          "jsx",
+          "kt",
+          "kts",
+          "lua",
+          "mjs",
+          "mpp",
+          "mts",
+          "php",
           "py",
+          "pyi",
+          "rb",
           "rs",
-          "tpp"
+          "sass",
+          "scala",
+          "scss",
+          "sh",
+          "sql",
+          "svelte",
+          "swift",
+          "tpp",
+          "ts",
+          "tsx",
+          "vue",
+          "zsh"
         ]
       },
       "documentation": {
-        "include_extensions": ["adoc", "markdown", "md", "rst"]
+        "include_extensions": [
+          "adoc",
+          "markdown",
+          "md",
+          "rst"
+        ]
       },
       "configuration": {
         "include_filenames": [
@@ -39,7 +74,12 @@
         ]
       },
       "data": {
-        "include_extensions": ["csv", "jsonl", "parquet", "tsv"]
+        "include_extensions": [
+          "csv",
+          "jsonl",
+          "parquet",
+          "tsv"
+        ]
       },
       "assets": {
         "include_extensions": [

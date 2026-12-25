@@ -84,11 +84,11 @@ fn json_analysis_contains_provenance_spans_and_inventory_only_languages() {
 
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    assert_eq!(report["report_schema_version"], "0.8.0");
+    assert_eq!(report["report_schema_version"], "0.13.0");
     assert_eq!(report["analysis"]["kind"], "syntax-analysis");
     assert_eq!(
         report["analysis"]["definition_version"],
-        "syntax-analysis-v6"
+        "syntax-analysis-v9"
     );
     assert!(report["inventory"]["inventory_only_languages"]["rust"].is_null());
     assert!(
@@ -488,7 +488,7 @@ auto callback = [](int value) { return value ? value : 0; };
     ]);
     let report: Value = serde_json::from_slice(&output.stdout).expect("report should be JSON");
     assert!(output.status.success());
-    assert_eq!(report["report_schema_version"], "0.8.0");
+    assert_eq!(report["report_schema_version"], "0.13.0");
     let analyzers = report["analyzers"].as_array().expect("analyzers array");
     assert_eq!(analyzers.len(), 2);
     let cpp = analyzers
@@ -634,4 +634,103 @@ fn a_closed_stdout_pipe_is_not_a_panic() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(!String::from_utf8_lossy(&result.stderr).contains("panicked"));
+}
+
+#[test]
+fn policy_identity_is_file_qualified_and_survives_preceding_edits() {
+    let repo = tempdir().unwrap();
+    let source = "pub fn risk(flag: bool) -> u8 { if flag { 1 } else { 0 } }";
+    for name in ["a.rs", "b.rs"] {
+        fs::write(repo.path().join(name), source).unwrap();
+    }
+    let analyze = || {
+        let output = run(&[
+            "analyze",
+            repo.path().to_str().unwrap(),
+            "--format",
+            "json",
+            "--complexity-review-at",
+            "2",
+        ]);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let before = analyze();
+    let rankings = before["review"]["rankings"].as_array().unwrap();
+    assert_ne!(rankings[0]["symbol_id"], rankings[1]["symbol_id"]);
+    let id = rankings.iter().find(|r| r["path"] == "a.rs").unwrap()["symbol_id"].clone();
+    fs::write(
+        repo.path().join("a.rs"),
+        format!("// preceding edit\n{source}"),
+    )
+    .unwrap();
+    let after = analyze();
+    assert_eq!(
+        after["review"]["rankings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "a.rs")
+            .unwrap()["symbol_id"],
+        id
+    );
+    let policy = repo.path().join("policy.json");
+    fs::write(&policy, serde_json::json!({"policy_version":"0.2.0","cyclomatic_complexity":{"human_review_at":2,"exceptions":[{"symbol_id":id,"unbounded":true,"reason":"a only"}]}}).to_string()).unwrap();
+    let output = run(&[
+        "analyze",
+        repo.path().to_str().unwrap(),
+        "--format",
+        "json",
+        "--policy",
+        policy.to_str().unwrap(),
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = report["review"]["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["path"] == "a.rs" && f["acknowledged"] == true)
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["path"] == "b.rs" && f["acknowledged"] == false)
+    );
+    fs::write(&policy, serde_json::json!({"policy_version":"0.2.0","cyclomatic_complexity":{"human_review_at":2,"exceptions":[{"symbol_id":"rust:0:risk","unbounded":true,"reason":"legacy approval"}]}}).to_string()).unwrap();
+    let output = run(&[
+        "analyze",
+        repo.path().to_str().unwrap(),
+        "--format",
+        "json",
+        "--policy",
+        policy.to_str().unwrap(),
+    ]);
+    let legacy: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        legacy["review"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "unmatched-review-exception")
+    );
+    assert!(
+        legacy["review"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["acknowledged"] == false)
+    );
+}
+
+#[test]
+fn unsupported_javascript_remains_in_mixed_review_coverage() {
+    let repo = tempdir().unwrap();
+    fs::write(repo.path().join("lib.rs"), "pub fn fine() {}").unwrap();
+    fs::write(repo.path().join("viewer.js"), "throw new Error('fixture');").unwrap();
+    let output = run(&["analyze", repo.path().to_str().unwrap(), "--format", "json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["review"]["coverage"]["unsupported_selected_files"],
+        1
+    );
+    assert_eq!(report["review"]["coverage"]["selected_language_files"], 2);
 }

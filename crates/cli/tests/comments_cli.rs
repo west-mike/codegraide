@@ -56,7 +56,7 @@ fn analyze_reports_documentation_by_default_and_can_disable_it() {
     let enabled = run(&["analyze", root, "--format", "json"]);
     let report: Value = serde_json::from_slice(&enabled.stdout).expect("analysis JSON");
     assert!(enabled.status.success());
-    assert_eq!(report["report_schema_version"], "0.8.0");
+    assert_eq!(report["report_schema_version"], "0.13.0");
     assert_eq!(report["documentation_coverage"]["status"], "complete");
     assert_eq!(report["documentation_coverage"]["counts"]["eligible"], 7);
     assert_eq!(report["documentation_coverage"]["counts"]["documented"], 4);
@@ -111,7 +111,7 @@ fn comments_reports_top_level_coverage_in_terminal_and_json() {
     assert_eq!(report["analysis"]["kind"], "documentation-coverage");
     assert_eq!(
         report["analysis"]["definition_version"],
-        "python-documentation-coverage-v1"
+        "python-documentation-coverage-v2"
     );
     assert_eq!(
         report["documentation_coverage"]["counts"]["coverage_basis_points"],
@@ -360,4 +360,22 @@ fn cpp_documentation_coverage_is_explicitly_not_applicable() {
         report["documentation_coverage"]["unsupported_selected_files"],
         1
     );
+}
+
+#[test]
+fn rust_documentation_separates_written_public_internal_and_inline_tests() {
+    let repository = tempdir().unwrap();
+    fs::write(repository.path().join("lib.rs"), "/// Interface\npub fn api() {}\nfn implementation() {}\n#[cfg(test)] mod tests { #[test] fn exercise() {} }\n").unwrap();
+    let output = run(&[
+        "comments",
+        repository.path().to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let populations = &report["documentation_coverage"]["by_audience"];
+    assert_eq!(populations["written-public"]["documented"], 1);
+    assert_eq!(populations["internal"]["missing"], 1);
+    assert_eq!(populations["test"]["eligible"], 2);
+    assert_eq!(report["documentation_coverage"]["counts"]["eligible"], 2);
 }

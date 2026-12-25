@@ -1,0 +1,16 @@
+{
+  "files": [
+    "Cargo.toml",
+    "src/main.rs",
+    "src/method.rs",
+    "src/trait_case.rs",
+    "src/module_case.rs",
+    "macros/Cargo.toml",
+    "macros/src/lib.rs"
+  ],
+  "labels": {
+    "src/method.rs": 1,
+    "src/trait_case.rs": 1,
+    "src/module_case.rs": 1
+  }
+}

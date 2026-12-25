@@ -9,6 +9,8 @@ codegraide-core = { path = "../../core" }
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
 toml.workspace = true
+syn = { version = "2.0.119", default-features = false, features = ["derive", "parsing"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true

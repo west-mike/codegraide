@@ -15,6 +15,14 @@ use codegraide_core::{
 };
 use serde::Deserialize;
 
+fn module_parent_hierarchy(name: &str, path: &Path) -> Vec<String> {
+    let mut parents = name.split('.').map(str::to_owned).collect::<Vec<_>>();
+    if path.file_name().and_then(|name| name.to_str()) != Some("__init__.py") {
+        parents.pop();
+    }
+    parents
+}
+
 const PROBE_SCHEMA_VERSION: &str = "codegraide-python-environment-v1";
 pub const PYTHON_IMPORT_RESOLUTION_DEFINITION_VERSION: &str = "python-import-resolution-v1";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,6 +91,9 @@ impl PythonDependencyResolver {
 }
 
 impl DependencyResolver for PythonDependencyResolver {
+    fn display_label(&self, name: &str) -> String {
+        name.rsplit('.').next().unwrap_or(name).to_owned()
+    }
     fn descriptor(&self) -> &DependencyResolverDescriptor {
         &self.descriptor
     }
@@ -140,6 +151,7 @@ impl DependencyResolver for PythonDependencyResolver {
             },
         ];
         Ok(ResolvedProjectDependencies {
+            namespace_bindings: vec![],
             local_units: resolution.local_modules,
             resolutions: resolution.resolutions,
             context_coverage: vec![DependencyResolutionContextCoverage {
@@ -435,10 +447,14 @@ fn build_module_catalog(
                 ));
                 continue;
             }
-            modules.push(LocalModule::new(
-                ModuleId::new(LanguageId::new("python"), module_name),
-                file.path.clone(),
-            ));
+            let parents = module_parent_hierarchy(&module_name, &file.path);
+            modules.push(
+                LocalModule::new(
+                    ModuleId::new(LanguageId::new("python"), module_name),
+                    file.path.clone(),
+                )
+                .with_parent_hierarchy(parents),
+            );
         }
     }
     modules.sort();
@@ -812,5 +828,22 @@ mod tests {
         let error = run_probe_with_timeout(&executable, Duration::from_millis(20))
             .expect_err("stalled probe should time out");
         assert!(error.to_string().contains("timed out"));
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+    #[test]
+    fn package_initializers_keep_their_package_group() {
+        assert_eq!(
+            module_parent_hierarchy("a.b", Path::new("a/b/__init__.py")),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            module_parent_hierarchy("a.b", Path::new("a/b.py")),
+            vec!["a"]
+        );
+        assert!(module_parent_hierarchy("single", Path::new("single.py")).is_empty());
     }
 }

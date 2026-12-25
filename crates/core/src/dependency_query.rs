@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use crate::dependency_output::{
+use crate::dependency_view::{
     DependencyGraphFilter, DependencyGraphView, DependencyGraphViewNode, filter_dependency_graph,
 };
 use crate::graph::{

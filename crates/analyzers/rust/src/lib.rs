@@ -1,8 +1,39 @@
 //! Rust syntax facts and conservative project resolution. No compiler is executed.
+mod lines;
+pub use lines::{LINE_COUNTER_ID, LINE_COUNTER_VERSION, count_lines};
+mod associated;
+mod attributes;
+mod bindings;
 mod calls;
+mod cargo;
+mod cargo_targets;
+mod exports;
+mod external_candidates;
 mod flow;
+mod implementation_index;
+mod implementation_patterns;
+mod imported_items;
+mod imports;
+mod local_imports;
+mod method_candidates;
+mod module_attributes;
+mod modules;
+mod names;
+mod namespaces;
+mod nodes;
+mod nominal;
+mod paths;
+mod prelude;
 mod project;
+mod receivers;
+mod scopes;
+mod standard_members;
+mod symbol_index;
 mod syntax;
+mod trait_defaults;
+mod trait_visibility;
+mod type_applications;
+mod type_properties;
 pub use calls::{RustCallResolution, resolve_rust_calls};
 pub use project::{
     RustDependencyResolver, resolve_rust_dependencies, resolve_rust_snapshot_dependencies,
@@ -47,15 +78,15 @@ impl RustAnalyzer {
             capabilities.insert(AnalyzerCapability::Documentation);
         }
         let descriptor = AnalyzerDescriptor {
-            id: "rust-tree-sitter".into(), language: LanguageId::new("rust"), version: "0.1.0".into(),
+            id: "rust-tree-sitter".into(), language: LanguageId::new("rust"), version: "0.22.0".into(),
             level: AnalysisLevel::Syntax, capabilities,
             documentation: documentation.then_some(DocumentationDefinition {
-                metric_id: "rust-documentation-coverage", version: "rust-documentation-coverage-v1",
+                metric_id: "rust-documentation-coverage", version: "rust-documentation-coverage-v3",
                 display_name: "Rust documentation coverage",
             }),
             grammar: Some(GrammarDescriptor { name: "tree-sitter-rust".into(), version: "0.24.0".into() }),
-            queries: ["symbols", "imports", "calls", "control-flow"].iter().map(|name| QueryDescriptor {
-                name: (*name).into(), version: format!("rust-{name}-v1"),
+            queries: ["symbols", "imports", "calls", "control-flow", "type-aliases", "source-context", "scopes", "implementations", "generic-declarations", "visibility"].iter().map(|name| QueryDescriptor {
+                name: (*name).into(), version: format!("rust-{name}-v{}", match *name { "calls" => 7, "type-aliases" => 3, "implementations" | "generic-declarations" => 2, "symbols" | "imports" => 2, _ => 1 }),
             }).collect(),
             measurements: metric_specs().into_iter().map(|(concept, id, unit)| MeasurementDescriptor {
                 concept, id: id.into(), definition_version: format!("{id}-v1"), unit: unit.into(),
@@ -128,3 +159,13 @@ pub(crate) fn metric_specs() -> [(MeasurementConcept, &'static str, &'static str
         ),
     ]
 }
+
+/// Definition versions produced by this analyzer and its written-call resolver.
+pub const CALL_DEFINITIONS: codegraide_core::CallAnalyzerDefinitions =
+    codegraide_core::CallAnalyzerDefinitions {
+        symbol_index: Some("rust-symbol-index-v2"),
+        declaration_definition_linking: None,
+        call_references: Some("rust-calls-v9"),
+        call_resolution: Some("rust-call-resolution-v92"),
+        modules: None,
+    };

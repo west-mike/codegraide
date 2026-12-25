@@ -7,7 +7,8 @@ use semver::Version;
 use serde::Deserialize;
 
 use crate::error::InventoryError;
-use crate::report::{FileCategory, InventoryDiagnostic, normalize_relative_path};
+use crate::paths::normalize_relative_path;
+use crate::source_model::{FileCategory, InventoryDiagnostic};
 
 const DEFAULT_CONFIG: &str = include_str!("../codegraide.json");
 const SUPPORTED_CONFIG_VERSION: &str = "0.1.0";

@@ -6,15 +6,41 @@ use codegraide_core::{
 use std::collections::{BTreeMap, BTreeSet};
 pub const DEFINITION: DocumentationDefinition = DocumentationDefinition {
     metric_id: "python-documentation-coverage",
-    version: "python-documentation-coverage-v1",
+    version: "python-documentation-coverage-v2",
     display_name: "Python documentation coverage",
 };
 pub(crate) fn eligibility(path: &std::path::Path, symbols: &[Symbol]) -> DocumentationEligibility {
     let by_id = symbols
         .iter()
         .map(|symbol| (symbol.id.clone(), symbol))
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     DocumentationEligibility {
+        audiences: symbols
+            .iter()
+            .map(|symbol| {
+                let test = is_conventional_python_test(path);
+                let nested = symbol
+                    .parent_id
+                    .as_ref()
+                    .and_then(|id| by_id.get(id))
+                    .is_some_and(|parent| {
+                        matches!(
+                            parent.kind,
+                            SymbolKind::Function | SymbolKind::Method | SymbolKind::Lambda
+                        )
+                    });
+                (
+                    symbol.id.clone(),
+                    if test {
+                        codegraide_core::DocumentationAudience::Test
+                    } else if !symbol.name.starts_with('_') && !nested {
+                        codegraide_core::DocumentationAudience::Public
+                    } else {
+                        codegraide_core::DocumentationAudience::Internal
+                    },
+                )
+            })
+            .collect(),
         is_test: is_conventional_python_test(path),
         symbols: eligible_documentation_symbols(symbols, &by_id)
             .into_iter()
@@ -50,7 +76,8 @@ fn is_eligible(symbol: &Symbol, symbols: &BTreeMap<SymbolId, &Symbol>) -> bool {
         | SymbolKind::Enum
         | SymbolKind::Trait
         | SymbolKind::Union
-        | SymbolKind::TypeAlias => false,
+        | SymbolKind::TypeAlias
+        | SymbolKind::EnumVariant => false,
     }
 }
 
@@ -246,6 +273,12 @@ mod tests {
                 status: file_status,
                 diagnostics: Vec::new(),
                 facts: AnalysisFacts {
+                    callable_member_inventories: Vec::new(),
+                    file_attributes: vec![],
+                    lexical_scopes: vec![],
+                    type_implementations: vec![],
+                    generic_declarations: vec![],
+                    declaration_visibility: vec![],
                     documentation_eligibility: None,
                     call_flows: Default::default(),
                     symbols: vec![

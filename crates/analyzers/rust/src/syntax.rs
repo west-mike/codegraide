@@ -1,3 +1,6 @@
+use crate::bindings::{binding_type, generic_type_parameter, local_binding};
+use crate::nodes::{children, span, text};
+use crate::paths::qualify;
 use codegraide_core::{
     AnalysisDiagnostic, AnalysisFacts, AnalysisInput, CallArgument, CallArgumentShape, CallForm,
     CallReference, CallableParameter, CallableSignature, DecisionEvent, DecisionEventKind,
@@ -5,31 +8,87 @@ use codegraide_core::{
     DocumentationStatus, FileAnalysis, FileAnalysisStatus, ImportContext, ImportReference,
     ImportScope, IncludeDelimiter, IncludeReference, Measurement, MeasurementConcept,
     MeasurementStatus, NestingEvent, NestingEventKind, Parameter, ParameterKind, ResolutionLevel,
-    SourcePosition, SourceSpan, Symbol, SymbolCompleteness, SymbolDeclaration, SymbolDocumentation,
-    SymbolId, SymbolKind, SymbolModifier, SymbolOccurrenceRole,
+    SourceSpan, Symbol, SymbolCompleteness, SymbolDeclaration, SymbolDocumentation, SymbolId,
+    SymbolKind, SymbolModifier, SymbolOccurrenceRole,
 };
 use tree_sitter::Node;
 
-pub(crate) fn text(n: Node<'_>, source: &[u8]) -> String {
-    String::from_utf8_lossy(&source[n.byte_range()]).into_owned()
-}
-pub(crate) fn span(n: Node<'_>) -> SourceSpan {
-    SourceSpan {
-        start_byte: n.start_byte(),
-        end_byte: n.end_byte(),
-        start: SourcePosition {
-            line: n.start_position().row + 1,
-            column: n.start_position().column + 1,
-        },
-        end: SourcePosition {
-            line: n.end_position().row + 1,
-            column: n.end_position().column + 1,
-        },
+// Method enumeration is independent of implementation header applicability.
+// Transforming attributes and macros may alter members; diagnostic-only lint
+// attributes do not change the written inventory.
+fn callable_members(n: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
+    if n.has_error()
+        || conditional(n, source)
+        || attribute_nodes(n)
+            .iter()
+            .any(|attribute| !crate::attributes::is_lint(&text(*attribute, source)))
+    {
+        return None;
     }
+    if n.kind() == "trait_item" && n.child_by_field_name("bounds").is_some() {
+        return None;
+    }
+    let body = n.child_by_field_name("body")?;
+    let mut methods = Vec::new();
+    for member in children(body) {
+        match member.kind() {
+            "function_item" | "function_signature_item" => {
+                methods.push(text(member.child_by_field_name("name")?, source))
+            }
+            "attribute_item" if crate::attributes::is_lint(&text(member, source)) => {}
+            "const_item" | "type_item" | "line_comment" | "block_comment" | "empty_statement" => {}
+            _ => return None,
+        }
+    }
+    Some(methods)
 }
-pub(crate) fn children(n: Node<'_>) -> Vec<Node<'_>> {
-    n.named_children(&mut n.walk()).collect()
+
+// Identity evidence is independent of whether cfg retains the implementation
+// and whether macros/attributes inside its body allow complete enumeration.
+fn implementation_header_stable(n: Node<'_>, source: &[u8]) -> bool {
+    if n.has_error() {
+        return false;
+    }
+    let mut header = children(n);
+    header.retain(|child| Some(*child) != n.child_by_field_name("body"));
+    while let Some(part) = header.pop() {
+        if matches!(
+            part.kind(),
+            "macro_invocation" | "attribute_item" | "inner_attribute_item"
+        ) {
+            return false;
+        }
+        header.extend(children(part));
+    }
+    let mut context = Some(n);
+    while let Some(node) = context {
+        if node.has_error() {
+            return false;
+        }
+        let inner = children(node)
+            .into_iter()
+            .chain(
+                node.child_by_field_name("body")
+                    .map(children)
+                    .unwrap_or_default(),
+            )
+            .filter(|child| child.kind() == "inner_attribute_item");
+        if attribute_nodes(node)
+            .into_iter()
+            .chain(inner)
+            .any(|attribute| {
+                !crate::attributes::is_lint(&text(attribute, source))
+                    && !crate::attributes::is_prelude_control(&text(attribute, source))
+                    && attribute_name(attribute, source) != "cfg"
+            })
+        {
+            return false;
+        }
+        context = node.parent();
+    }
+    true
 }
+
 fn attribute_nodes(n: Node<'_>) -> Vec<Node<'_>> {
     let mut result = vec![];
     let mut previous = n.prev_named_sibling();
@@ -46,7 +105,10 @@ fn attribute_nodes(n: Node<'_>) -> Vec<Node<'_>> {
 fn attribute_name(n: Node<'_>, source: &[u8]) -> String {
     n.named_child(0)
         .and_then(|a| a.named_child(0))
-        .map(|name| text(name, source))
+        .map(|name| {
+            let spelling = text(name, source);
+            spelling.strip_prefix("r#").unwrap_or(&spelling).to_owned()
+        })
         .unwrap_or_default()
 }
 fn cfg_attribute(n: Node<'_>, source: &[u8]) -> bool {
@@ -62,6 +124,39 @@ fn conditional(n: Node<'_>, source: &[u8]) -> bool {
     }
     false
 }
+// A call's written body may be replaced independently of its selected target.
+// Normalize that source uncertainty before any language-specific lookup runs.
+fn call_requires_preprocessing(n: Node<'_>, source: &[u8]) -> bool {
+    if n.kind() == "macro_invocation" {
+        return true;
+    }
+    let mut context = Some(n);
+    while let Some(node) = context {
+        let inner = children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "inner_attribute_item");
+        if attribute_nodes(node)
+            .into_iter()
+            .chain(inner)
+            .any(|attribute| !call_attribute_preserves_source(attribute, source))
+        {
+            return true;
+        }
+        context = node.parent();
+    }
+    false
+}
+
+// Module paths select source ownership, which module resolution checks separately.
+// A checked literal path does not rewrite the body collected from that source.
+fn call_attribute_preserves_source(attribute: Node<'_>, source: &[u8]) -> bool {
+    let expression = text(attribute, source);
+    crate::attributes::preserves_definition(&expression)
+        || (attribute_name(attribute, source) == "path"
+            && crate::module_attributes::module_path(std::iter::once(expression.as_str()))
+                .is_ok_and(|path| path.is_some()))
+}
+
 pub(crate) fn extract(
     input: AnalysisInput<'_>,
     root: Node<'_>,
@@ -73,6 +168,14 @@ pub(crate) fn extract(
         diagnostics: vec![],
         documentation,
     };
+    e.facts.file_attributes = children(root)
+        .into_iter()
+        .filter(|n| n.kind() == "inner_attribute_item")
+        .map(|n| Decorator {
+            expression: text(n, input.source),
+            span: span(n),
+        })
+        .collect();
     e.visit(root, None, None, "", 0);
     if std::str::from_utf8(input.source).is_err() {
         e.diagnostics.push(AnalysisDiagnostic {
@@ -83,7 +186,57 @@ pub(crate) fn extract(
         });
     }
     if documentation {
+        let test_file = input
+            .path
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some("tests" | "benches")));
         e.facts.documentation_eligibility = Some(DocumentationEligibility {
+            audiences: e
+                .facts
+                .symbols
+                .iter()
+                .map(|symbol| {
+                    let node = root
+                        .descendant_for_byte_range(symbol.span.start_byte, symbol.span.end_byte);
+                    let mut ancestor = node;
+                    let mut test = test_file
+                        || symbol
+                            .qualified_name
+                            .split("::")
+                            .any(|part| part == "tests");
+                    while let Some(current) = ancestor {
+                        test |= attribute_nodes(current).iter().any(|attribute| {
+                            let text = text(*attribute, input.source)
+                                .split_whitespace()
+                                .collect::<String>();
+                            text == "#[test]" || text.contains("cfg(test)")
+                        });
+                        ancestor = current.parent();
+                    }
+                    let public = node.is_some_and(|mut node| {
+                        if symbol.kind == SymbolKind::EnumVariant {
+                            while node.kind() != "enum_item" {
+                                let Some(parent) = node.parent() else { break };
+                                node = parent;
+                            }
+                        }
+                        children(node).iter().any(|child| {
+                            child.kind() == "visibility_modifier"
+                                && text(*child, input.source) == "pub"
+                        })
+                    });
+                    (
+                        symbol.id.clone(),
+                        if test {
+                            codegraide_core::DocumentationAudience::Test
+                        } else if public {
+                            codegraide_core::DocumentationAudience::Public
+                        } else {
+                            codegraide_core::DocumentationAudience::Internal
+                        },
+                    )
+                })
+                .collect(),
             is_test: input
                 .path
                 .components()
@@ -123,185 +276,16 @@ impl Extraction<'_> {
         owner: &str,
         depth: usize,
     ) {
-        if n.is_error() || n.is_missing() {
-            self.diagnostics.push(AnalysisDiagnostic {
-                severity: DiagnosticSeverity::Warning,
-                code: if n.is_missing() {
-                    "missing-syntax"
-                } else {
-                    "parse-error"
-                }
-                .into(),
-                message: "Rust syntax recovery; affected callable metrics are unavailable".into(),
-                span: Some(span(n)),
-            });
-        }
+        self.record_node_evidence(n);
         if n.kind() == "macro_definition" {
             return;
         }
         if n.kind() == "impl_item" {
-            let ty = n
-                .child_by_field_name("type")
-                .map(|n| text(n, self.source))
-                .unwrap_or_default();
-            let ty = ty.split('<').next().unwrap_or(&ty);
-            let name = match n.child_by_field_name("trait") {
-                Some(tr) => format!("<{ty} as {}>", text(tr, self.source)),
-                None => ty.to_owned(),
-            };
-            let qualified = qualify(owner, &name);
-            if let Some(body) = n.child_by_field_name("body") {
-                self.visit(body, parent, None, &qualified, 0);
-            }
+            self.visit_implementation(n, parent, owner);
             return;
         }
-        let kind = match n.kind() {
-            "function_item" | "function_signature_item" => Some(
-                if n.parent()
-                    .and_then(|p| p.parent())
-                    .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item"))
-                {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                },
-            ),
-            "closure_expression" => Some(SymbolKind::Lambda),
-            "mod_item" => Some(SymbolKind::Module),
-            "struct_item" => Some(SymbolKind::Struct),
-            "enum_item" => Some(SymbolKind::Enum),
-            "trait_item" => Some(SymbolKind::Trait),
-            "union_item" => Some(SymbolKind::Union),
-            "type_item" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            let name_node = n.child_by_field_name("name");
-            let name = name_node.map(|n| text(n, self.source)).unwrap_or_else(|| {
-                format!(
-                    "<closure@{}:{}>",
-                    n.start_position().row + 1,
-                    n.start_position().column + 1
-                )
-            });
-            let qualified = qualify(owner, &name);
-            let body = n.child_by_field_name("body");
-            let is_callable = matches!(
-                kind,
-                SymbolKind::Function | SymbolKind::Method | SymbolKind::Lambda
-            );
-            let signature = is_callable.then(|| signature(n, self.source));
-            if n.kind() == "function_signature_item" {
-                self.facts.declarations.push(SymbolDeclaration {
-                    parent_id: parent.map(|i| self.facts.symbols[i].id.clone()),
-                    kind,
-                    name,
-                    qualified_name: qualified,
-                    role: SymbolOccurrenceRole::Declaration,
-                    span: span(n),
-                    name_span: name_node.map(span),
-                    completeness: completeness(n),
-                    callable_signature: signature,
-                });
-                return;
-            }
-            let id = SymbolId::new(format!("rust:{}:{}", n.start_byte(), qualified));
-            let mut modifiers = std::collections::BTreeSet::new();
-            if children(n).iter().any(|c| {
-                c.kind() == "function_modifiers"
-                    && text(*c, self.source)
-                        .split_whitespace()
-                        .any(|s| s == "async")
-            }) {
-                modifiers.insert(SymbolModifier::Async);
-            }
-            let index = self.facts.symbols.len();
-            self.facts.symbols.push(Symbol {
-                id: id.clone(),
-                parent_id: parent.map(|i| self.facts.symbols[i].id.clone()),
-                kind,
-                direct_declaration: true,
-                name,
-                qualified_name: qualified.clone(),
-                span: span(n),
-                body_span: body.map(span),
-                name_span: name_node.map(span),
-                completeness: completeness(n),
-                modifiers,
-                parameters: signature
-                    .as_ref()
-                    .map(|s| {
-                        s.parameters
-                            .iter()
-                            .map(|p| Parameter {
-                                name: p.name.clone().unwrap_or_default(),
-                                kind: ParameterKind::PositionalOnly,
-                                span: p.span,
-                                has_default: false,
-                                has_annotation: p.type_spelling.is_some(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                decorators: attribute_nodes(n)
-                    .into_iter()
-                    .map(|a| Decorator {
-                        expression: text(a, self.source),
-                        span: span(a),
-                    })
-                    .collect(),
-                callable_signature: signature,
-                documentation: self.documentation.then(|| documentation(n, self.source)),
-                nesting_events: vec![],
-                decision_events: vec![],
-                measurements: vec![],
-            });
-            if n.kind() == "mod_item" && body.is_none() {
-                let path_attribute = attribute_nodes(n)
-                    .into_iter()
-                    .find(|a| attribute_name(*a, self.source) == "path");
-                let path = path_attribute
-                    .and_then(|a| a.named_child(0))
-                    .and_then(|a| a.child_by_field_name("value"))
-                    .and_then(|value| {
-                        if !matches!(value.kind(), "string_literal" | "raw_string_literal") {
-                            return None;
-                        }
-                        let spelling = text(value, self.source);
-                        let first = spelling.find('"')?;
-                        let last = spelling.rfind('"')?;
-                        (last > first).then(|| spelling[first + 1..last].to_owned())
-                    });
-                self.facts
-                    .dependencies
-                    .push(DependencyReference::Include(IncludeReference {
-                        target: path.unwrap_or_else(|| self.facts.symbols[index].name.clone()),
-                        delimiter: if path_attribute.is_some() {
-                            IncludeDelimiter::Quote
-                        } else {
-                            IncludeDelimiter::Angle
-                        },
-                        conditional: conditional(n, self.source),
-                        resolution: ResolutionLevel::Syntactic,
-                        enclosing_symbol: parent.map(|i| self.facts.symbols[i].id.clone()),
-                        span: span(n),
-                    }));
-            }
-            if let Some(body) = body {
-                self.visit(
-                    body,
-                    Some(index),
-                    if is_callable { Some(index) } else { None },
-                    &qualified,
-                    0,
-                );
-                if is_callable {
-                    self.facts
-                        .call_flows
-                        .insert(id, crate::flow::extract(body, self.source));
-                    self.measure(index, n, body);
-                }
-            }
+        if let Some(kind) = item_kind(n) {
+            self.visit_item(n, parent, owner, kind);
             return;
         }
         if n.kind() == "use_declaration" {
@@ -317,9 +301,13 @@ impl Extraction<'_> {
             return;
         }
         if n.kind() == "extern_crate_declaration" {
-            if let Some(name) = n.child_by_field_name("name") {
-                self.imports(name, "", parent, false, conditional(n, self.source));
-            }
+            self.imports(
+                n,
+                "",
+                parent,
+                callable.is_some(),
+                conditional(n, self.source),
+            );
             return;
         }
         if matches!(
@@ -331,6 +319,238 @@ impl Extraction<'_> {
         if n.kind() == "macro_invocation" {
             return;
         }
+        let next_depth = self.record_control_flow(n, callable, depth);
+        for child in children(n) {
+            self.visit(child, parent, callable, owner, next_depth);
+        }
+    }
+    // Record syntax and visibility evidence even for nodes whose children we skip.
+    fn record_node_evidence(&mut self, n: Node<'_>) {
+        if let Some(visibility) = declaration_visibility(n, self.source) {
+            self.facts.declaration_visibility.push(visibility);
+        }
+        if n.kind() == "trait_item" {
+            self.facts
+                .callable_member_inventories
+                .push(codegraide_core::CallableMemberInventory {
+                    span: span(n),
+                    names: callable_members(n, self.source),
+                });
+        }
+        if n.kind() == "block" {
+            self.facts.lexical_scopes.push(span(n));
+        }
+        if n.is_error() || n.is_missing() {
+            self.diagnostics.push(AnalysisDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: if n.is_missing() {
+                    "missing-syntax"
+                } else {
+                    "parse-error"
+                }
+                .into(),
+                message: "Rust syntax recovery; affected callable metrics are unavailable".into(),
+                span: Some(span(n)),
+            });
+        }
+    }
+    fn visit_implementation(&mut self, n: Node<'_>, parent: Option<usize>, owner: &str) {
+        self.facts
+            .type_implementations
+            .push(codegraide_core::TypeImplementation {
+                header_stable: Some(implementation_header_stable(n, self.source)),
+                declared_methods: callable_members(n, self.source),
+                target: n
+                    .child_by_field_name("type")
+                    .map(|ty| text(ty, self.source))
+                    .unwrap_or_default(),
+                interface: n
+                    .child_by_field_name("trait")
+                    .map(|interface| text(interface, self.source)),
+                parameters: n
+                    .child_by_field_name("type_parameters")
+                    .map(children)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|parameter| text(*parameter, self.source))
+                    .collect(),
+                constraints: children(n)
+                    .iter()
+                    .find(|child| child.kind() == "where_clause")
+                    .map(|clause| text(*clause, self.source)),
+                span: span(n),
+                complete: !n.has_error() && !conditional(n, self.source),
+            });
+        let ty = n
+            .child_by_field_name("type")
+            .map(|n| text(n, self.source))
+            .unwrap_or_default();
+        let ty = ty.split('<').next().unwrap_or(&ty);
+        let name = match n.child_by_field_name("trait") {
+            Some(tr) => format!("<{ty} as {}>", text(tr, self.source)),
+            None => ty.to_owned(),
+        };
+        let qualified = qualify(owner, &name);
+        if let Some(body) = n.child_by_field_name("body") {
+            self.visit(body, parent, None, &qualified, 0);
+        }
+    }
+
+    // Register one lexical item and give its body an independent callable scope.
+    fn visit_item(&mut self, n: Node<'_>, parent: Option<usize>, owner: &str, kind: SymbolKind) {
+        let name_node = n.child_by_field_name("name");
+        let name = name_node.map(|n| text(n, self.source)).unwrap_or_else(|| {
+            format!(
+                "<closure@{}:{}>",
+                n.start_position().row + 1,
+                n.start_position().column + 1
+            )
+        });
+        let qualified = qualify(owner, &name);
+        if kind == SymbolKind::TypeAlias {
+            if let Some(target) = n.child_by_field_name("type") {
+                self.facts
+                    .using_references
+                    .push(codegraide_core::UsingReference {
+                        kind: codegraide_core::UsingReferenceKind::Alias,
+                        target: text(target, self.source),
+                        alias: Some(qualified.clone()),
+                        span: span(n),
+                        complete: !n.has_error()
+                            && !conditional(n, self.source)
+                            && nominal_alias_scope(n),
+                    });
+            }
+        }
+        if let Some(declaration) = generic_declaration(n, self.source) {
+            self.facts.generic_declarations.push(declaration);
+        }
+        let body = n.child_by_field_name("body");
+        let is_callable = matches!(
+            kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Lambda
+        );
+        let signature = is_callable.then(|| signature(n, self.source));
+        if n.kind() == "function_signature_item" {
+            self.facts.declarations.push(SymbolDeclaration {
+                parent_id: parent.map(|i| self.facts.symbols[i].id.clone()),
+                kind,
+                name,
+                qualified_name: qualified,
+                role: SymbolOccurrenceRole::Declaration,
+                span: span(n),
+                name_span: name_node.map(span),
+                completeness: completeness(n),
+                callable_signature: signature,
+            });
+            return;
+        }
+        let id = SymbolId::new(format!("rust:{}:{}", n.start_byte(), qualified));
+        let mut modifiers = std::collections::BTreeSet::new();
+        if children(n).iter().any(|c| {
+            c.kind() == "function_modifiers"
+                && text(*c, self.source)
+                    .split_whitespace()
+                    .any(|s| s == "async")
+        }) {
+            modifiers.insert(SymbolModifier::Async);
+        }
+        let index = self.facts.symbols.len();
+        self.facts.symbols.push(Symbol {
+            id: id.clone(),
+            parent_id: parent.map(|i| self.facts.symbols[i].id.clone()),
+            kind,
+            direct_declaration: true,
+            name,
+            qualified_name: qualified.clone(),
+            span: span(n),
+            body_span: body.map(span),
+            name_span: name_node.map(span),
+            completeness: completeness(n),
+            modifiers,
+            parameters: signature
+                .as_ref()
+                .map(|s| {
+                    s.parameters
+                        .iter()
+                        .map(|p| Parameter {
+                            name: p.name.clone().unwrap_or_default(),
+                            kind: ParameterKind::PositionalOnly,
+                            span: p.span,
+                            has_default: false,
+                            has_annotation: p.type_spelling.is_some(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            decorators: attribute_nodes(n)
+                .into_iter()
+                .chain(body.into_iter().flat_map(children).filter(|child| {
+                    kind == SymbolKind::Module && child.kind() == "inner_attribute_item"
+                }))
+                .map(|a| Decorator {
+                    expression: text(a, self.source),
+                    span: span(a),
+                })
+                .collect(),
+            callable_signature: signature,
+            documentation: self.documentation.then(|| documentation(n, self.source)),
+            nesting_events: vec![],
+            decision_events: vec![],
+            measurements: vec![],
+        });
+        if n.kind() == "mod_item" && body.is_none() {
+            let path = crate::module_attributes::module_path(
+                self.facts.symbols[index]
+                    .decorators
+                    .iter()
+                    .map(|attribute| attribute.expression.as_str()),
+            );
+            if let Err(reason) = &path {
+                self.diagnostics.push(AnalysisDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "unsupported-module-path".into(),
+                    message: (*reason).into(),
+                    span: Some(span(n)),
+                });
+            }
+            // Preserve the written module name if path evidence cannot be decoded.
+            // Project lookup validates the attribute before selecting any source.
+            let path = path.unwrap_or(None);
+            let delimiter = if path.is_some() {
+                IncludeDelimiter::Quote
+            } else {
+                IncludeDelimiter::Angle
+            };
+            self.facts
+                .dependencies
+                .push(DependencyReference::Include(IncludeReference {
+                    target: path.unwrap_or_else(|| self.facts.symbols[index].name.clone()),
+                    delimiter,
+                    conditional: conditional(n, self.source),
+                    resolution: ResolutionLevel::Syntactic,
+                    enclosing_symbol: parent.map(|i| self.facts.symbols[i].id.clone()),
+                    span: span(n),
+                }));
+        }
+        if let Some(body) = body {
+            self.visit(
+                body,
+                Some(index),
+                if is_callable { Some(index) } else { None },
+                &qualified,
+                0,
+            );
+            if is_callable {
+                self.facts
+                    .call_flows
+                    .insert(id, crate::flow::extract(body, self.source));
+                self.measure(index, n, body);
+            }
+        }
+    }
+
+    fn record_control_flow(&mut self, n: Node<'_>, callable: Option<usize>, depth: usize) -> usize {
         let nesting = match n.kind() {
             "if_expression" => Some(NestingEventKind::Conditional),
             "for_expression" | "while_expression" | "loop_expression" => {
@@ -392,10 +612,9 @@ impl Extraction<'_> {
                 });
             }
         }
-        for child in children(n) {
-            self.visit(child, parent, callable, owner, next_depth);
-        }
+        next_depth
     }
+
     fn imports(
         &mut self,
         n: Node<'_>,
@@ -421,7 +640,9 @@ impl Extraction<'_> {
                 }
             }
             _ => {
-                let path = if n.kind() == "use_as_clause" {
+                let path = if n.kind() == "extern_crate_declaration" {
+                    n.child_by_field_name("name").unwrap_or(n)
+                } else if n.kind() == "use_as_clause" {
                     n.child_by_field_name("path").unwrap_or(n)
                 } else {
                     n
@@ -478,8 +699,8 @@ impl Extraction<'_> {
             })
             .flatten();
         let callee = text(function, self.source);
-        let shadowed = shadowed(n, &callee, self.source);
-        let receiver_type_hint = receiver
+        let shadowed = local_binding(n, &callee, self.source).is_some();
+        let receiver_annotation = receiver
             .as_deref()
             .and_then(|name| binding_type(n, name, self.source));
         let args = n
@@ -514,6 +735,17 @@ impl Extraction<'_> {
                 CallForm::Constructor
             } else if member {
                 CallForm::Member
+            } else if function.kind() == "scoped_identifier"
+                && generic_type_parameter(
+                    n,
+                    text(function, self.source)
+                        .split("::")
+                        .next()
+                        .unwrap_or_default(),
+                    self.source,
+                )
+            {
+                CallForm::Functor
             } else if function.kind() == "scoped_identifier" {
                 CallForm::Qualified
             } else if function.kind() == "identifier" && !shadowed {
@@ -522,10 +754,19 @@ impl Extraction<'_> {
                 CallForm::Functor
             },
             receiver,
-            receiver_type_hint,
+            receiver_type_hint: receiver_annotation
+                .as_ref()
+                .map(|evidence| evidence.nominal.clone()),
+            receiver_binding_mutable: receiver_annotation
+                .as_ref()
+                .and_then(|evidence| evidence.mutable),
+            receiver_type_spelling: receiver_annotation
+                .as_ref()
+                .map(|evidence| evidence.spelling.clone()),
+            receiver_type_span: receiver_annotation.map(|evidence| evidence.span),
             span: span(n),
             syntax_complete: !n.has_error(),
-            preprocessing_uncertain: conditional(n, self.source) || n.kind() == "macro_invocation",
+            preprocessing_uncertain: call_requires_preprocessing(n, self.source),
         });
     }
     fn measure(&mut self, index: usize, node: Node<'_>, body: Node<'_>) {
@@ -549,6 +790,27 @@ impl Extraction<'_> {
         }).collect();
     }
 }
+
+fn nominal_alias_scope(mut node: Node<'_>) -> bool {
+    let alias = node;
+    loop {
+        let unsupported_parameters =
+            node.child_by_field_name("type_parameters")
+                .is_some_and(|parameters| {
+                    node != alias
+                        || children(parameters)
+                            .iter()
+                            .any(|parameter| parameter.kind() != "lifetime_parameter")
+                });
+        if unsupported_parameters || matches!(node.kind(), "trait_item" | "impl_item") {
+            return false;
+        }
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        node = parent;
+    }
+}
 fn contains_cfg(n: Node<'_>, source: &[u8]) -> bool {
     if matches!(
         n.kind(),
@@ -567,15 +829,6 @@ fn completeness(n: Node<'_>) -> SymbolCompleteness {
         SymbolCompleteness::Partial
     } else {
         SymbolCompleteness::Complete
-    }
-}
-pub(crate) fn qualify(owner: &str, name: &str) -> String {
-    if owner.is_empty() {
-        name.into()
-    } else if name.is_empty() {
-        owner.into()
-    } else {
-        format!("{owner}::{name}")
     }
 }
 fn signature(n: Node<'_>, source: &[u8]) -> CallableSignature {
@@ -661,52 +914,121 @@ fn documentation(n: Node<'_>, source: &[u8]) -> SymbolDocumentation {
     }
 }
 
-fn shadowed(call: Node<'_>, name: &str, source: &[u8]) -> bool {
-    local_binding(call, name, source).is_some()
-}
-fn pattern_binds(n: Node<'_>, name: &str, source: &[u8]) -> bool {
-    n.child_by_field_name("pattern").is_some_and(|pattern| {
-        text(pattern, source)
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|p| p == name)
+fn generic_declaration(n: Node<'_>, source: &[u8]) -> Option<codegraide_core::GenericDeclaration> {
+    let list = n.child_by_field_name("type_parameters");
+    let constraints = children(n)
+        .iter()
+        .find(|child| child.kind() == "where_clause")
+        .map(|clause| text(*clause, source));
+    if list.is_none() && constraints.is_none() {
+        return None;
+    }
+    let parameters = list
+        .map(children)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|child| !matches!(child.kind(), "line_comment" | "block_comment"))
+        .map(|parameter| generic_parameter(parameter, source))
+        .collect::<Vec<_>>();
+    let complete = !n.has_error()
+        && !conditional(n, source)
+        && parameters.iter().all(|parameter| {
+            parameter.kind != codegraide_core::GenericParameterKind::Unknown
+                && !parameter.name.is_empty()
+        });
+    Some(codegraide_core::GenericDeclaration {
+        parameters,
+        constraints,
+        span: span(n),
+        complete,
     })
 }
-fn local_binding<'a>(call: Node<'a>, name: &str, source: &[u8]) -> Option<Node<'a>> {
-    let mut node = call;
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "block" {
-            if let Some(binding) = children(parent).into_iter().rev().find(|n| {
-                n.start_byte() < node.start_byte()
-                    && n.kind() == "let_declaration"
-                    && pattern_binds(*n, name, source)
-            }) {
-                return Some(binding);
-            }
-        }
-        if matches!(parent.kind(), "for_expression" | "match_arm")
-            && pattern_binds(parent, name, source)
-        {
-            return Some(parent);
-        }
-        if matches!(parent.kind(), "function_item" | "closure_expression") {
-            break;
-        }
-        node = parent;
+
+fn generic_parameter(n: Node<'_>, source: &[u8]) -> codegraide_core::GenericParameter {
+    use codegraide_core::GenericParameterKind;
+    let field = |name| n.child_by_field_name(name).map(|node| text(node, source));
+    codegraide_core::GenericParameter {
+        kind: match n.kind() {
+            "type_parameter" => GenericParameterKind::Type,
+            "const_parameter" => GenericParameterKind::Value,
+            "lifetime_parameter" => GenericParameterKind::Lifetime,
+            _ => GenericParameterKind::Unknown,
+        },
+        name: field("name").unwrap_or_default(),
+        spelling: text(n, source),
+        type_spelling: field("type"),
+        bounds: field("bounds"),
+        default: field("default_type").or_else(|| field("value")),
+        span: span(n),
     }
-    None
 }
-// Only written annotations are hints; constructor return types and assignments
-// need semantic analysis and are deliberately not inferred here.
-fn binding_type(call: Node<'_>, name: &str, source: &[u8]) -> Option<String> {
-    let binding = local_binding(call, name, source)?;
-    if binding
-        .child_by_field_name("pattern")
-        .is_some_and(|p| text(p, source) == name)
-    {
-        binding
-            .child_by_field_name("type")
-            .map(|ty| text(ty, source))
-    } else {
-        None
+
+// Preserve written access without interpreting privacy or enclosing module access.
+fn declaration_visibility(
+    n: Node<'_>,
+    source: &[u8],
+) -> Option<codegraide_core::DeclarationVisibility> {
+    use codegraide_core::{DeclarationVisibility, WrittenVisibility};
+    if !matches!(
+        n.kind(),
+        "function_item"
+            | "function_signature_item"
+            | "mod_item"
+            | "struct_item"
+            | "enum_item"
+            | "enum_variant"
+            | "trait_item"
+            | "union_item"
+            | "type_item"
+            | "associated_type"
+            | "const_item"
+            | "static_item"
+            | "use_declaration"
+            | "extern_crate_declaration"
+            | "field_declaration"
+    ) {
+        return None;
+    }
+    let modifiers = children(n)
+        .into_iter()
+        .filter(|child| child.kind() == "visibility_modifier")
+        .collect::<Vec<_>>();
+    let visibility = match modifiers.as_slice() {
+        [] => WrittenVisibility::Inherited,
+        [modifier] if text(*modifier, source) == "pub" => WrittenVisibility::Public,
+        [modifier] => WrittenVisibility::Restricted(text(*modifier, source)),
+        _ => WrittenVisibility::Unknown,
+    };
+    Some(DeclarationVisibility {
+        complete: !n.has_error()
+            && !conditional(n, source)
+            && !matches!(visibility, WrittenVisibility::Unknown),
+        visibility,
+        span: span(n),
+    })
+}
+
+// Classify written items without changing extraction or traversal state.
+fn item_kind(n: Node<'_>) -> Option<SymbolKind> {
+    match n.kind() {
+        "function_item" | "function_signature_item" => Some(
+            if n.parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item"))
+            {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            },
+        ),
+        "closure_expression" => Some(SymbolKind::Lambda),
+        "mod_item" => Some(SymbolKind::Module),
+        "struct_item" => Some(SymbolKind::Struct),
+        "enum_item" => Some(SymbolKind::Enum),
+        "enum_variant" => Some(SymbolKind::EnumVariant),
+        "trait_item" => Some(SymbolKind::Trait),
+        "union_item" => Some(SymbolKind::Union),
+        "type_item" => Some(SymbolKind::TypeAlias),
+        _ => None,
     }
 }

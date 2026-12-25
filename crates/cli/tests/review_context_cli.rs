@@ -264,6 +264,10 @@ fn bounds_unresolved_calls_and_bad_references_are_explicit() {
             .contains_key("changed-symbol-limit")
     );
     let full = json(root, &["--base", &base, "--head", &head]);
+    assert_eq!(
+        report["changes"], full["changes"],
+        "body limits must not hide the change index"
+    );
     assert!(
         full["relations"]
             .as_array()

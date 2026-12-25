@@ -9,9 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::analysis::RepositoryAnalysis;
 use crate::analyzer::{DependencyReference, ImportRequirement, ImportScope, ImportUsage};
-use crate::report::LanguageId;
+use crate::source_model::LanguageId;
 
 pub const DEPENDENCY_GRAPH_DEFINITION_VERSION: &str = "dependency-graph-v2";
 pub const DEPENDENCY_FAN_IN_DEFINITION_VERSION: &str = "dependency-fan-in-v2";
@@ -58,11 +57,22 @@ pub struct DependencyResolutionContextCoverage {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ResolvedProjectDependencies {
     pub local_units: Vec<LocalModule>,
+    /// Available name bindings supplied by project context, not written dependency edges.
+    pub namespace_bindings: Vec<ProjectNamespaceBinding>,
     pub resolutions: Vec<ProjectDependencyResolution>,
     pub context_coverage: Vec<DependencyResolutionContextCoverage>,
     pub summary_lines: Vec<String>,
     pub metadata: BTreeMap<String, String>,
     pub diagnostics: Vec<String>,
+}
+
+/// A name available within a module, with explicit resolution certainty.
+/// Languages decide inheritance and lookup rules; graph edges still require references.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ProjectNamespaceBinding {
+    pub source_module: ModuleId,
+    pub name: String,
+    pub outcome: DependencyResolutionOutcome,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -85,84 +95,6 @@ impl fmt::Display for DependencyResolverError {
 }
 
 impl std::error::Error for DependencyResolverError {}
-
-pub trait DependencyResolver {
-    fn descriptor(&self) -> &DependencyResolverDescriptor;
-
-    fn resolve(
-        &self,
-        analysis: &RepositoryAnalysis,
-    ) -> Result<ResolvedProjectDependencies, DependencyResolverError>;
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum DependencyResolverRegistryError {
-    DuplicateLanguage(LanguageId),
-    UnavailableLanguage(LanguageId),
-}
-
-impl fmt::Display for DependencyResolverRegistryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateLanguage(language) => write!(
-                formatter,
-                "dependency resolver for language {:?} is already registered",
-                language.as_str()
-            ),
-            Self::UnavailableLanguage(language) => write!(
-                formatter,
-                "dependency resolver for language {:?} is not installed",
-                language.as_str()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DependencyResolverRegistryError {}
-
-#[derive(Default)]
-pub struct DependencyResolverRegistry {
-    resolvers: BTreeMap<LanguageId, Box<dyn DependencyResolver>>,
-}
-
-impl DependencyResolverRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register(
-        &mut self,
-        resolver: Box<dyn DependencyResolver>,
-    ) -> Result<(), DependencyResolverRegistryError> {
-        let language = resolver.descriptor().language.clone();
-        if self.resolvers.contains_key(&language) {
-            return Err(DependencyResolverRegistryError::DuplicateLanguage(language));
-        }
-        self.resolvers.insert(language, resolver);
-        Ok(())
-    }
-
-    pub fn languages(&self) -> impl Iterator<Item = &LanguageId> {
-        self.resolvers.keys()
-    }
-
-    pub fn get(&self, language: &LanguageId) -> Option<&dyn DependencyResolver> {
-        self.resolvers.get(language).map(Box::as_ref)
-    }
-
-    pub fn resolve(
-        &self,
-        language: &LanguageId,
-        analysis: &RepositoryAnalysis,
-    ) -> Result<ResolvedProjectDependencies, DependencyResolverError> {
-        let resolver = self.get(language).ok_or_else(|| {
-            DependencyResolverError::new(
-                DependencyResolverRegistryError::UnavailableLanguage(language.clone()).to_string(),
-            )
-        })?;
-        resolver.resolve(analysis)
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct DependencyGraphInputExclusions {
@@ -217,11 +149,36 @@ impl ModuleId {
 }
 
 /// A local module identity and its repository-relative source path.
-#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Debug, Clone)]
 pub struct LocalModule {
     pub id: ModuleId,
     pub path: PathBuf,
     pub outgoing_dependencies_analyzed: bool,
+    /// Analyzer-supplied display parents. Some(empty) means the hierarchy root;
+    /// None requests a repository-directory fallback, independent of language.
+    pub parent_hierarchy: Option<Vec<String>>,
+}
+
+// Display metadata does not change graph identity or edge matching.
+impl PartialEq for LocalModule {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for LocalModule {}
+impl PartialOrd for LocalModule {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for LocalModule {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.id, &self.path, self.outgoing_dependencies_analyzed).cmp(&(
+            &other.id,
+            &other.path,
+            other.outgoing_dependencies_analyzed,
+        ))
+    }
 }
 
 impl LocalModule {
@@ -230,7 +187,13 @@ impl LocalModule {
             id,
             path: path.into(),
             outgoing_dependencies_analyzed: true,
+            parent_hierarchy: None,
         }
+    }
+
+    pub fn with_parent_hierarchy(mut self, segments: Vec<String>) -> Self {
+        self.parent_hierarchy = Some(segments);
+        self
     }
 
     pub fn with_outgoing_dependencies_analyzed(mut self, analyzed: bool) -> Self {
@@ -445,7 +408,9 @@ impl ProjectDependencyResolution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::RepositoryAnalysis;
     use crate::analyzer::{ResolutionLevel, SourcePosition, SourceSpan};
+    use crate::dependency_resolver::*;
 
     fn module(language: &str, name: &str) -> ModuleId {
         ModuleId::new(LanguageId::new(language), name)

@@ -205,3 +205,11 @@ Exit status is 0 for a generated report (including explicit omissions or parser
 uncertainty), 1 for operational errors, and Clap's 2 for invalid CLI arguments.
 
 Rust snapshot resolution reads committed Cargo.toml files and written module declarations without executing Cargo. It shares the normal Rust call resolver and its explicit uncertainty. See [Rust analysis](RUST_ANALYZER.md).
+
+### Large changes
+
+`changes` retains the complete cheap reference index even when `--max-symbols`
+omits bodies. Named callable changes are selected across files before closures.
+The symbol/edge/code limits still bound expanded context. Use an omitted before
+or after reference with `--symbol` for a fresh bounded neighborhood, or `--body`
+for source retrieval; the index is not a claim that every body was reviewed.

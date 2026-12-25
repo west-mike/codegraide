@@ -1,5 +1,5 @@
 //! Bounded written control flow; this is not a runtime execution trace.
-use crate::syntax::{children, text};
+use crate::nodes::{children, text};
 use codegraide_core::{CallFlow, CallFlowKind as K};
 use tree_sitter::Node;
 

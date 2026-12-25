@@ -14,7 +14,8 @@ pub struct CallJsonReport {
     pub language: String,
     pub definitions: CallDefinitionVersions,
     pub coverage: JsonCallCoverage,
-    pub cpp_modules: Vec<JsonCppModuleSummary>,
+    #[serde(rename = "cpp_modules")] // Legacy wire name; the model is language-neutral.
+    pub modules: Vec<JsonLanguageModuleSummary>,
     pub architecture_groups: Vec<String>,
     pub view: JsonCallView,
     pub nodes: Vec<JsonCallNode>,
@@ -41,7 +42,7 @@ pub struct CallDefinitionVersions {
 }
 
 #[derive(Debug, Serialize)]
-pub struct JsonCppModuleSummary {
+pub struct JsonLanguageModuleSummary {
     pub path: String,
     pub name: String,
     pub partition: Option<String>,
@@ -49,12 +50,12 @@ pub struct JsonCppModuleSummary {
     pub exported: bool,
     pub complete: bool,
     pub exported_symbols: Vec<String>,
-    pub imports: Vec<JsonCppModuleImport>,
-    pub exports: Vec<JsonCppModuleExport>,
+    pub imports: Vec<JsonLanguageModuleImport>,
+    pub exports: Vec<JsonLanguageModuleExport>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct JsonCppModuleImport {
+pub struct JsonLanguageModuleImport {
     pub target: String,
     pub kind: &'static str,
     pub exported: bool,
@@ -65,7 +66,7 @@ pub struct JsonCppModuleImport {
 }
 
 #[derive(Debug, Serialize)]
-pub struct JsonCppModuleExport {
+pub struct JsonLanguageModuleExport {
     pub target: String,
     pub complete: bool,
     pub line: usize,
@@ -154,6 +155,9 @@ pub struct JsonCallEvidence {
     pub form: &'static str,
     pub receiver: Option<String>,
     pub receiver_type_hint: Option<String>,
+    pub receiver_binding_mutable: Option<bool>,
+    pub receiver_type_spelling: Option<String>,
+    pub receiver_type_span: Option<crate::source_json::JsonSourceSpan>,
     pub argument_expressions: Vec<String>,
     pub argument_type_hints: Vec<Option<String>>,
     pub syntax_complete: bool,
@@ -166,7 +170,27 @@ pub struct JsonCallScc {
     pub members: Vec<String>,
 }
 
+/// Analyzer-owned provenance. Core never infers resolver versions from a language name.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallAnalyzerDefinitions {
+    pub symbol_index: Option<&'static str>,
+    pub declaration_definition_linking: Option<&'static str>,
+    pub call_references: Option<&'static str>,
+    pub call_resolution: Option<&'static str>,
+    pub modules: Option<&'static str>,
+}
+
 impl CallJsonReport {
+    pub fn with_analyzer_definitions(mut self, definitions: CallAnalyzerDefinitions) -> Self {
+        self.definitions.symbol_index = definitions.symbol_index;
+        self.definitions.declaration_definition_linking =
+            definitions.declaration_definition_linking;
+        self.definitions.call_references = definitions.call_references;
+        self.definitions.call_resolution = definitions.call_resolution;
+        self.definitions.modules = definitions.modules;
+        self
+    }
+
     pub fn from_analysis(analysis: &CallGraphAnalysis, view: &CallGraphView) -> Self {
         let language = view
             .nodes
@@ -197,24 +221,11 @@ impl CallJsonReport {
                 fan_in: CALL_FAN_IN_DEFINITION_VERSION,
                 fan_out: CALL_FAN_OUT_DEFINITION_VERSION,
                 strongly_connected_components: CALL_SCC_DEFINITION_VERSION,
-                symbol_index: match language {
-                    "cpp" => Some("cpp-symbol-index-v2"),
-                    "rust" => Some("rust-symbol-index-v1"),
-                    _ => None,
-                },
-                declaration_definition_linking: (language == "cpp")
-                    .then_some("cpp-declaration-definition-linking-v2"),
-                call_references: match language {
-                    "cpp" => Some("cpp-call-references-v1"),
-                    "rust" => Some("rust-calls-v1"),
-                    _ => None,
-                },
-                call_resolution: match language {
-                    "cpp" => Some("cpp-call-resolution-v1"),
-                    "rust" => Some("rust-call-resolution-v1"),
-                    _ => None,
-                },
-                modules: (language == "cpp").then_some("cpp-modules-v1"),
+                symbol_index: None,
+                declaration_definition_linking: None,
+                call_references: None,
+                call_resolution: None,
+                modules: None,
             },
             coverage: JsonCallCoverage {
                 total_calls: analysis.coverage.total_calls,
@@ -225,7 +236,7 @@ impl CallJsonReport {
                 unresolved_calls: analysis.coverage.unresolved_calls,
                 unavailable_calls: analysis.coverage.unavailable_calls,
             },
-            cpp_modules: cpp_modules(view),
+            modules: language_modules(view),
             architecture_groups: architecture_groups(view),
             view: JsonCallView {
                 focus_symbols: view.filter.focus_symbols.clone(),
@@ -248,7 +259,7 @@ impl CallJsonReport {
                     let (symbol_kind, path, ordinal, candidates, symbol) = match &node.node {
                         CallNode::LocalSymbol(symbol) => (
                             Some(symbol.id.kind.as_str()),
-                            Some(crate::report::json_path(&symbol.path)),
+                            Some(crate::paths::json_path(&symbol.path)),
                             Some(symbol.id.duplicate_ordinal),
                             Vec::new(),
                             Some(symbol),
@@ -325,7 +336,7 @@ fn json_candidate(symbol: &ProjectSymbol) -> JsonCallCandidate {
             .signature
             .as_ref()
             .map(|signature| signature.display.clone()),
-        path: crate::report::json_path(&symbol.path),
+        path: crate::paths::json_path(&symbol.path),
         line: symbol.span.start.line,
     }
 }
@@ -345,7 +356,7 @@ fn json_relation(relation: &CallRelation, ids: &BTreeMap<CallNode, String>) -> J
             .evidence
             .iter()
             .map(|evidence| JsonCallEvidence {
-                source_path: crate::report::json_path(&evidence.source_path),
+                source_path: crate::paths::json_path(&evidence.source_path),
                 expression: evidence.reference.expression.clone(),
                 callee: evidence.reference.callee.clone(),
                 components: evidence.reference.components.clone(),
@@ -356,6 +367,12 @@ fn json_relation(relation: &CallRelation, ids: &BTreeMap<CallNode, String>) -> J
                 form: evidence.reference.form.as_str(),
                 receiver: evidence.reference.receiver.clone(),
                 receiver_type_hint: evidence.reference.receiver_type_hint.clone(),
+                receiver_binding_mutable: evidence.reference.receiver_binding_mutable,
+                receiver_type_spelling: evidence.reference.receiver_type_spelling.clone(),
+                receiver_type_span: evidence
+                    .reference
+                    .receiver_type_span
+                    .map(crate::source_json::JsonSourceSpan::from_span),
                 argument_expressions: evidence
                     .reference
                     .argument_details
@@ -375,7 +392,7 @@ fn json_relation(relation: &CallRelation, ids: &BTreeMap<CallNode, String>) -> J
     }
 }
 
-fn cpp_modules(view: &CallGraphView) -> Vec<JsonCppModuleSummary> {
+fn language_modules(view: &CallGraphView) -> Vec<JsonLanguageModuleSummary> {
     let mut exported_by_module = BTreeMap::<String, Vec<String>>::new();
     for symbol in view.nodes.iter().filter_map(|node| match &node.node {
         CallNode::LocalSymbol(symbol) => Some(symbol),
@@ -398,8 +415,8 @@ fn cpp_modules(view: &CallGraphView) -> Vec<JsonCppModuleSummary> {
                 .unwrap_or_default();
             exported_symbols.sort();
             exported_symbols.dedup();
-            JsonCppModuleSummary {
-                path: crate::report::json_path(&project_module.path),
+            JsonLanguageModuleSummary {
+                path: crate::paths::json_path(&project_module.path),
                 name: project_module.module.name.clone(),
                 partition: project_module.module.partition.clone(),
                 kind: project_module.module.kind.as_str(),
@@ -409,7 +426,7 @@ fn cpp_modules(view: &CallGraphView) -> Vec<JsonCppModuleSummary> {
                 imports: project_module
                     .imports
                     .iter()
-                    .map(|import| JsonCppModuleImport {
+                    .map(|import| JsonLanguageModuleImport {
                         target: import.target.clone(),
                         kind: import.kind.as_str(),
                         exported: import.exported,
@@ -422,7 +439,7 @@ fn cpp_modules(view: &CallGraphView) -> Vec<JsonCppModuleSummary> {
                 exports: project_module
                     .exports
                     .iter()
-                    .map(|export| JsonCppModuleExport {
+                    .map(|export| JsonLanguageModuleExport {
                         target: export.target.clone(),
                         complete: export.complete,
                         line: export.span.start.line,
@@ -459,7 +476,7 @@ fn architecture_groups(view: &CallGraphView) -> Vec<String> {
 
 fn json_location(location: &crate::ProjectSymbolLocation) -> JsonSymbolLocation {
     JsonSymbolLocation {
-        path: crate::report::json_path(&location.path),
+        path: crate::paths::json_path(&location.path),
         line: location.span.start.line,
         column: location.span.start.column,
     }

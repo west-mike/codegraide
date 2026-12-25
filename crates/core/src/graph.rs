@@ -12,7 +12,7 @@ use crate::dependencies::{
     DependencyResolutionOutcome, DependencyTarget, LocalModule, ModuleId,
     ProjectDependencyResolution, UnresolvedDependencyReason,
 };
-use crate::report::LanguageId;
+use crate::source_model::LanguageId;
 
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub enum DependencyNode {
@@ -78,6 +78,22 @@ impl DependencyNodeKind {
 }
 
 impl DependencyNode {
+    /// Full semantic name, without language-specific shortening.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::LocalModule(module) => module.id.qualified_name(),
+            Self::StandardLibrary(module) => module.qualified_name(),
+            Self::InstalledDistribution {
+                distribution_display_name,
+                ..
+            } => distribution_display_name,
+            Self::SystemHeader { name, .. } | Self::ExternalHeader { name, .. } => name,
+            Self::Ambiguous { requested, .. }
+            | Self::Unresolved { requested, .. }
+            | Self::ContextDependent { requested, .. } => requested,
+        }
+    }
+
     pub fn kind(&self) -> DependencyNodeKind {
         match self {
             Self::LocalModule(_) => DependencyNodeKind::LocalModule,
@@ -171,6 +187,10 @@ pub enum DependencyGraphError {
         first_path: PathBuf,
         second_path: PathBuf,
     },
+    ConflictingModuleHierarchy {
+        module: ModuleId,
+        path: PathBuf,
+    },
     UnknownSourceModule {
         module: ModuleId,
     },
@@ -214,6 +234,12 @@ impl fmt::Display for DependencyGraphError {
                 module_name(module),
                 first_path.display(),
                 second_path.display()
+            ),
+            Self::ConflictingModuleHierarchy { module, path } => write!(
+                formatter,
+                "local module {} at {} has conflicting display hierarchies",
+                module_name(module),
+                path.display()
             ),
             Self::UnknownSourceModule { module } => write!(
                 formatter,
@@ -430,9 +456,36 @@ fn build_catalog(
     }
     for modules in catalog.values_mut() {
         modules.sort();
-        modules.dedup();
+        let mut merged: Vec<LocalModule> = Vec::new();
+        for module in std::mem::take(modules) {
+            if let Some(existing) = merged.last_mut().filter(|existing| **existing == module) {
+                merge_hierarchy(existing, module)?;
+            } else {
+                merged.push(module);
+            }
+        }
+        *modules = merged;
     }
     Ok(catalog)
+}
+
+fn merge_hierarchy(
+    existing: &mut LocalModule,
+    module: LocalModule,
+) -> Result<(), DependencyGraphError> {
+    match (&existing.parent_hierarchy, &module.parent_hierarchy) {
+        (Some(left), Some(right)) if left != right => {
+            Err(DependencyGraphError::ConflictingModuleHierarchy {
+                module: module.id,
+                path: module.path,
+            })
+        }
+        (None, Some(_)) => {
+            existing.parent_hierarchy = module.parent_hierarchy;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_relative_path(
@@ -663,6 +716,35 @@ mod tests {
                 _ => false,
             })
             .expect("local module metric")
+    }
+
+    #[test]
+    fn hierarchy_metadata_does_not_split_nodes_or_edges() {
+        let plain = local("a");
+        let display = plain.clone().with_parent_hierarchy(vec!["group".into()]);
+        let other = local("b");
+        for modules in [
+            vec![plain.clone(), display.clone(), other.clone()],
+            vec![display.clone(), plain.clone(), other.clone()],
+        ] {
+            let graph = analyze_dependency_graph(&modules, &[exact(&other, &plain, 0)]).unwrap();
+            assert_eq!(graph.nodes.len(), 2);
+            assert_eq!(metric(&graph, "a").fan_in, 1);
+            let DependencyNode::LocalModule(module) = &metric(&graph, "a").node else {
+                panic!("local node")
+            };
+            assert_eq!(module.parent_hierarchy, Some(vec!["group".into()]));
+        }
+        let conflicting = plain.with_parent_hierarchy(vec!["different".into()]);
+        for modules in [
+            vec![display.clone(), conflicting.clone()],
+            vec![conflicting, display],
+        ] {
+            assert!(matches!(
+                analyze_dependency_graph(&modules, &[]),
+                Err(DependencyGraphError::ConflictingModuleHierarchy { .. })
+            ));
+        }
     }
 
     #[test]

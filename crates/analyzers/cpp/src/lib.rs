@@ -1,3 +1,6 @@
+mod lines;
+pub use lines::{C_LINE_COUNTER_ID, C_LINE_COUNTER_VERSION, count_c_lines};
+pub use lines::{LINE_COUNTER_ID, LINE_COUNTER_VERSION, count_lines};
 mod call_flow;
 mod namespace_recovery;
 mod review_identity;
@@ -21,7 +24,9 @@ use tree_sitter::{Language, Node, Parser, Query};
 
 mod architecture;
 mod call_resolution;
+mod qualification;
 mod resolution;
+mod symbol_index;
 
 pub use architecture::{
     ARCHITECTURE_SCHEMA_VERSION, ArchitectureError, ArchitectureGroup, apply_architecture_file,
@@ -198,6 +203,31 @@ impl LanguageAnalyzer for CppAnalyzer {
         &self.descriptor
     }
 
+    fn repository_diagnostics(&self, files: &[FileAnalysis]) -> Vec<AnalysisDiagnostic> {
+        let count = files
+            .iter()
+            .filter(|file| {
+                file.path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension == "C" || extension.eq_ignore_ascii_case("h")
+                    })
+            })
+            .count();
+        if count == 0 {
+            return Vec::new();
+        }
+        vec![AnalysisDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: "ambiguous-c-cpp-extension-grammar".into(),
+            message: format!(
+                "{count} selected .C/.h/.H file(s) were parsed with the C++ grammar; these extensions can also contain C or shared C/C++ code"
+            ),
+            span: None,
+        }]
+    }
+
     fn analyze(&mut self, input: AnalysisInput<'_>) -> FileAnalysis {
         let Some(tree) = self.parser.parse(input.source, None) else {
             return FileAnalysis {
@@ -255,6 +285,12 @@ impl LanguageAnalyzer for CppAnalyzer {
             },
             diagnostics,
             facts: AnalysisFacts {
+                callable_member_inventories: Vec::new(),
+                file_attributes: vec![],
+                lexical_scopes: vec![],
+                type_implementations: vec![],
+                generic_declarations: vec![],
+                declaration_visibility: vec![],
                 documentation_eligibility: None,
                 symbols: extraction.symbols,
                 declarations: extraction.declarations,
@@ -1200,6 +1236,9 @@ impl<'a> Extraction<'a> {
             form,
             receiver,
             receiver_type_hint,
+            receiver_type_span: None,
+            receiver_binding_mutable: None,
+            receiver_type_spelling: None,
             span: source_span(node),
             syntax_complete: completeness(node) == SymbolCompleteness::Complete
                 && !has_conditional_preprocessor_ancestor(node),
@@ -1289,6 +1328,9 @@ impl<'a> Extraction<'a> {
             form: CallForm::Constructor,
             receiver: None,
             receiver_type_hint: None,
+            receiver_type_span: None,
+            receiver_binding_mutable: None,
+            receiver_type_spelling: None,
             span: source_span(node),
             syntax_complete: completeness(node) == SymbolCompleteness::Complete
                 && !has_conditional_preprocessor_ancestor(node),
@@ -1379,6 +1421,9 @@ impl<'a> Extraction<'a> {
             form: CallForm::Constructor,
             receiver: None,
             receiver_type_hint: None,
+            receiver_type_span: None,
+            receiver_binding_mutable: None,
+            receiver_type_spelling: None,
             span: source_span(node),
             syntax_complete: completeness(node) == SymbolCompleteness::Complete
                 && !has_conditional_preprocessor_ancestor(node),
@@ -1975,3 +2020,13 @@ fn nesting_order(left: &NestingEvent, right: &NestingEvent) -> std::cmp::Orderin
         .then_with(|| left.span.end_byte.cmp(&right.span.end_byte))
         .then_with(|| left.kind.cmp(&right.kind))
 }
+
+/// Definition versions produced by this analyzer and its written-call resolver.
+pub const CALL_DEFINITIONS: codegraide_core::CallAnalyzerDefinitions =
+    codegraide_core::CallAnalyzerDefinitions {
+        symbol_index: Some("cpp-symbol-index-v2"),
+        declaration_definition_linking: Some("cpp-declaration-definition-linking-v2"),
+        call_references: Some("cpp-call-references-v1"),
+        call_resolution: Some("cpp-call-resolution-v1"),
+        modules: Some("cpp-modules-v1"),
+    };

@@ -162,6 +162,7 @@ pub struct AnalyzerProvenance {
     pub grammar: Option<String>,
     pub grammar_version: Option<String>,
     pub queries: BTreeMap<String, String>,
+    pub limitations: Vec<String>,
 }
 impl From<&crate::AnalyzerDescriptor> for AnalyzerProvenance {
     fn from(d: &crate::AnalyzerDescriptor) -> Self {
@@ -171,6 +172,7 @@ impl From<&crate::AnalyzerDescriptor> for AnalyzerProvenance {
             version: d.version.clone(),
             grammar: d.grammar.as_ref().map(|g| g.name.clone()),
             grammar_version: d.grammar.as_ref().map(|g| g.version.clone()),
+            limitations: d.limitations.clone(),
             queries: d
                 .queries
                 .iter()
@@ -787,111 +789,58 @@ fn source_location(
     }
 }
 
-pub fn assemble_context(
+/// Select named changes across files before spending the body budget on closures.
+/// The cheap change index stays complete; its references support --symbol/--body
+/// continuation even when the corresponding body is outside the current budget.
+fn prioritize_changes(
+    changes: &mut [Change],
     base: Option<&ContextSnapshot>,
     head: &ContextSnapshot,
-    renames: &BTreeMap<PathBuf, PathBuf>,
-    anchor: Option<&str>,
-    limits: ContextLimits,
-) -> ContextReport {
-    let all_changes = base.map(|b| changes(b, head, renames)).unwrap_or_default();
-    let files = base
-        .map(|b| changed_files(b, head, renames, &all_changes))
-        .unwrap_or_default();
-    let mut analyzers = base
-        .into_iter()
-        .flat_map(|b| &b.analyzers)
-        .chain(&head.analyzers)
-        .cloned()
-        .collect::<Vec<_>>();
-    analyzers.sort_by(|a, b| (&a.id, &a.version).cmp(&(&b.id, &b.version)));
-    analyzers.dedup_by(|a, b| a.id == b.id && a.version == b.version);
-    let languages = analyzers
-        .iter()
-        .map(|a| a.language.as_str())
-        .collect::<BTreeSet<_>>();
-    let language = match languages.len() {
-        0 => "none".into(),
-        1 => languages.iter().next().unwrap().to_string(),
-        _ => "mixed".into(),
-    };
-    let mut report = ContextReport {
-        schema_version: SCHEMA_VERSION,
-        base: base.map(|b| b.git.commit.clone()),
-        head: head.git.commit.clone(),
-        language,
-        analyzers,
-        files,
-        changes: Vec::new(),
-        symbols: Vec::new(),
-        relations: Vec::new(),
-        limits,
-        omissions: BTreeMap::new(),
-        limitations: vec![
-            "written-calls-only; macro, conditional, template and dynamic targets may be missing".into(),
-            "C++ snapshots use tracked includes only; compilation databases and untracked generated files are not consulted".into(),
-            "Python snapshots use committed pyproject.toml and package paths only; environments, dynamic imports and runtime dispatch are not evaluated".into(),
-            "supporting types are signature-name candidates, not semantic type resolution; aliases and member-type closure are not expanded".into(),
-            "cross-revision matching uses path/rename, name and unique signatures; ambiguous changes remain unpaired".into(),
-            "changed files without changed functions may contain type, global, include, comment, or unsupported changes; no semantic impact inference is performed".into(),
-        ],
-        diagnostics: Vec::new(),
-    };
-    let mut selected = BTreeMap::<String, Selection>::new();
-    let mut roots = Vec::new();
-    let mut changed = BTreeSet::new();
-    let mut counterparts = BTreeMap::new();
-    for change in all_changes {
-        let ids: Vec<_> = change.before.iter().chain(change.after.iter()).collect();
-        for id in &ids {
-            changed.insert((*id).clone());
-        }
-        if let (Some(b), Some(h)) = (&change.before, &change.after) {
-            counterparts.insert(b.clone(), h.clone());
-            counterparts.insert(h.clone(), b.clone());
-        }
-        if selected.len() + ids.len() > report.limits.max_symbols {
-            *report
-                .omissions
-                .entry("changed-symbol-limit".into())
-                .or_default() += ids.len();
-            continue;
-        }
-        for id in ids {
-            select(
-                &mut selected,
-                id,
-                "changed",
-                true,
-                report.limits.max_symbols,
-                None,
+) {
+    let mut slots = BTreeMap::new();
+    let mut priorities = BTreeMap::new();
+    for change in changes.iter() {
+        let symbol = change
+            .after
+            .as_ref()
+            .and_then(|id| head.symbols.get(id))
+            .or_else(|| {
+                change
+                    .before
+                    .as_ref()
+                    .and_then(|id| base.and_then(|b| b.symbols.get(id)))
+            });
+        if let Some(symbol) = symbol {
+            let closure = symbol.id.kind == SymbolKind::Lambda;
+            let rank = slots
+                .entry((closure, symbol.path.clone()))
+                .or_insert(0usize);
+            priorities.insert(
+                (change.before.clone(), change.after.clone()),
+                (
+                    closure,
+                    *rank,
+                    symbol.path.clone(),
+                    symbol.id.qualified_name.clone(),
+                ),
             );
-            roots.push(id.clone());
+            *rank += 1;
         }
-        report.changes.push(change);
     }
-    if let Some(id) = anchor {
-        select(
-            &mut selected,
-            id,
-            "requested",
-            true,
-            report.limits.max_symbols,
-            None,
-        );
-        roots.push(id.into());
-    }
-    let snapshots: Vec<_> = base.into_iter().chain(std::iter::once(head)).collect();
-    let lookup: BTreeMap<_, _> = snapshots
-        .iter()
-        .flat_map(|snapshot| {
-            snapshot
-                .symbols
-                .keys()
-                .map(move |id| (id.as_str(), *snapshot))
-        })
-        .collect();
-    let seeds: BTreeSet<_> = roots.iter().cloned().collect();
+    changes.sort_by_key(|change| {
+        priorities
+            .get(&(change.before.clone(), change.after.clone()))
+            .cloned()
+    });
+}
+
+fn expand_calls(
+    report: &mut ContextReport,
+    selected: &mut BTreeMap<String, Selection>,
+    roots: Vec<String>,
+    lookup: &BTreeMap<&str, &ContextSnapshot>,
+    seeds: &BTreeSet<String>,
+) {
     let mut queue: VecDeque<_> = roots.into_iter().map(|id| (id, 0)).collect();
     let mut visited = BTreeSet::new();
     let mut used_edges = BTreeSet::new();
@@ -910,7 +859,7 @@ pub fn assemble_context(
             .filter(|(_, e)| e.from == id || e.to.as_deref() == Some(id.as_str()))
         {
             if used_edges.insert((snapshot.git.commit.clone(), index)) {
-                push_relation(&mut report, edge.clone(), &seeds);
+                push_relation(report, edge.clone(), seeds);
             }
             let neighbor = if edge.from == id {
                 edge.to
@@ -927,7 +876,7 @@ pub fn assemble_context(
                     continue;
                 }
                 if select(
-                    &mut selected,
+                    selected,
                     neighbor,
                     role,
                     full,
@@ -954,6 +903,14 @@ pub fn assemble_context(
                 .count(),
         );
     }
+}
+
+fn expand_signature_types(
+    report: &mut ContextReport,
+    selected: &mut BTreeMap<String, Selection>,
+    lookup: &BTreeMap<&str, &ContextSnapshot>,
+    seeds: &BTreeSet<String>,
+) {
     // Supporting type matches are deliberately labeled inferred/ambiguous.
     let mut requested: Vec<_> = selected.keys().cloned().collect();
     // Prefer the changed/requested function when several signatures name a type.
@@ -998,7 +955,7 @@ pub fn assemble_context(
         for tids in candidates.into_values() {
             for tid in &tids {
                 if !select(
-                    &mut selected,
+                    selected,
                     tid,
                     "type",
                     true,
@@ -1021,7 +978,7 @@ pub fn assemble_context(
                 }
             }
             push_relation(
-                &mut report,
+                report,
                 ContextEdge {
                     snapshot: snapshot.git.commit.clone(),
                     from: id.clone(),
@@ -1050,10 +1007,119 @@ pub fn assemble_context(
                     expression: types.clone(),
                     reason: Some("lexical signature type name; not compiler-resolved".into()),
                 },
-                &seeds,
+                seeds,
             );
         }
     }
+}
+
+pub fn assemble_context(
+    base: Option<&ContextSnapshot>,
+    head: &ContextSnapshot,
+    renames: &BTreeMap<PathBuf, PathBuf>,
+    anchor: Option<&str>,
+    limits: ContextLimits,
+) -> ContextReport {
+    let mut all_changes = base.map(|b| changes(b, head, renames)).unwrap_or_default();
+    prioritize_changes(&mut all_changes, base, head);
+    let files = base
+        .map(|b| changed_files(b, head, renames, &all_changes))
+        .unwrap_or_default();
+    let mut analyzers = base
+        .into_iter()
+        .flat_map(|b| &b.analyzers)
+        .chain(&head.analyzers)
+        .cloned()
+        .collect::<Vec<_>>();
+    analyzers.sort_by(|a, b| (&a.id, &a.version).cmp(&(&b.id, &b.version)));
+    analyzers.dedup_by(|a, b| a.id == b.id && a.version == b.version);
+    let languages = analyzers
+        .iter()
+        .map(|a| a.language.as_str())
+        .collect::<BTreeSet<_>>();
+    let language = match languages.len() {
+        0 => "none".into(),
+        1 => languages.iter().next().unwrap().to_string(),
+        _ => "mixed".into(),
+    };
+    let mut report = ContextReport {
+        schema_version: SCHEMA_VERSION,
+        base: base.map(|b| b.git.commit.clone()),
+        head: head.git.commit.clone(),
+        language,
+        analyzers,
+        files,
+        changes: all_changes,
+        symbols: Vec::new(),
+        relations: Vec::new(),
+        limits,
+        omissions: BTreeMap::new(),
+        limitations: vec![
+            "changes is a complete reference index; symbol bodies are prioritized across files, then closures; use --symbol or --body to continue omitted work".into(),
+            "written-calls-only; macro, conditional, template and dynamic targets may be missing".into(),
+            "snapshots use committed source and analyzer-supplied project context; external build environments and generated files may be unavailable".into(),
+            "supporting types are signature-name candidates, not semantic type resolution; aliases and member-type closure are not expanded".into(),
+            "cross-revision matching uses path/rename, name and unique signatures; ambiguous changes remain unpaired".into(),
+            "changed files without changed functions may contain type, global, include, comment, or unsupported changes; no semantic impact inference is performed".into(),
+        ],
+        diagnostics: Vec::new(),
+    };
+    let mut selected = BTreeMap::<String, Selection>::new();
+    let mut roots = Vec::new();
+    let mut changed = BTreeSet::new();
+    let mut counterparts = BTreeMap::new();
+    for change in &report.changes {
+        let ids: Vec<_> = change.before.iter().chain(change.after.iter()).collect();
+        for id in &ids {
+            changed.insert((*id).clone());
+        }
+        if let (Some(b), Some(h)) = (&change.before, &change.after) {
+            counterparts.insert(b.clone(), h.clone());
+            counterparts.insert(h.clone(), b.clone());
+        }
+        if selected.len() + ids.len() > report.limits.max_symbols {
+            *report
+                .omissions
+                .entry("changed-symbol-limit".into())
+                .or_default() += ids.len();
+            continue;
+        }
+        for id in ids {
+            select(
+                &mut selected,
+                id,
+                "changed",
+                true,
+                report.limits.max_symbols,
+                None,
+            );
+            roots.push(id.clone());
+        }
+    }
+    if let Some(id) = anchor {
+        select(
+            &mut selected,
+            id,
+            "requested",
+            true,
+            report.limits.max_symbols,
+            None,
+        );
+        roots.push(id.into());
+    }
+    let snapshots: Vec<_> = base.into_iter().chain(std::iter::once(head)).collect();
+    let lookup: BTreeMap<_, _> = snapshots
+        .iter()
+        .flat_map(|snapshot| {
+            snapshot
+                .symbols
+                .keys()
+                .map(move |id| (id.as_str(), *snapshot))
+        })
+        .collect();
+    let seeds: BTreeSet<_> = roots.iter().cloned().collect();
+    expand_calls(&mut report, &mut selected, roots, &lookup, &seeds);
+    expand_signature_types(&mut report, &mut selected, &lookup, &seeds);
     let mut budget = report.limits.max_code_bytes;
     // Changed bodies and direct callers receive the byte budget before optional callees.
     let order = group_context(selected, &lookup, &changed, &head.git.commit);

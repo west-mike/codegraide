@@ -86,7 +86,8 @@ Use `-h` instead of `--help` for a short option list.
 
 ## Current limits
 
-Rust and C currently have file inventory and line counts only. Call graphs
+C currently has file inventory and line counts only. Rust has syntax analysis,
+metrics, dependency graphs and conservative call resolution. Call graphs
 come from reading source code, not a compiler (intentional, might change in future); macros, dynamic calls, and parser errors can
 leave missing or uncertain connections.
 Try a smaller repository or directory first. Large C++ call graphs can use a

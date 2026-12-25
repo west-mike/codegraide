@@ -17,7 +17,7 @@ pub const CALL_GRAPH_DEFINITION_VERSION: &str = "call-graph-v2";
 pub const CALL_FAN_IN_DEFINITION_VERSION: &str = "call-fan-in-v2";
 pub const CALL_FAN_OUT_DEFINITION_VERSION: &str = "call-fan-out-v2";
 pub const CALL_SCC_DEFINITION_VERSION: &str = "call-scc-v2";
-pub const CALL_REPORT_SCHEMA_VERSION: &str = "0.2.0";
+pub const CALL_REPORT_SCHEMA_VERSION: &str = "0.4.0";
 
 #[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SymbolQualification {
@@ -1003,6 +1003,9 @@ mod tests {
                 form: crate::CallForm::Unknown,
                 receiver: None,
                 receiver_type_hint: None,
+                receiver_type_span: None,
+                receiver_binding_mutable: None,
+                receiver_type_spelling: None,
                 span: span(byte),
                 syntax_complete: true,
                 preprocessing_uncertain: false,
